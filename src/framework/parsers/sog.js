@@ -129,11 +129,19 @@ class SogParser {
         const gsplatCentersEnabledAtLoad = this.app.scene?.gsplatCentersEnabled !== false;
 
         // transform meta to latest shape
-        if (meta.version === undefined) {
+        if (meta?.version === undefined) {
             Debug.deprecated('Loading SOG v1 data which is deprecated. Please recompress your scene with latest tools.');
             meta = upgradeMeta(meta);
         } else if (meta.version !== 2 && meta.version !== 3) {
             callback(`Error loading gsplat: unsupported SOG version ${meta.version} in ${url.original}`);
+            return;
+        }
+
+        // A manifest lacking a required texture fails before any download (v3 has no quats)
+        const named = sub => meta[sub]?.files?.length ?? 0;
+        if (named('means') < 2 || (meta.version !== 3 && named('quats') < 1) || named('scales') < 1 || named('sh0') < 1 ||
+            (meta.shN && named('shN') < 2)) {
+            callback(`Error reading gsplat meta: ${url.original} [a required texture is not named]`);
             return;
         }
 
@@ -222,7 +230,7 @@ class SogParser {
             data.numSplats = meta.count;
             data.means_l = refs.means[0].texture;
             data.means_u = refs.means[1].texture;
-            data.quats = refs.quats[0].texture;
+            data.quats = refs.quats[0]?.texture ?? null;
             data.scales = refs.scales[0].texture;
             data.sh0 = refs.sh0[0].texture;
             data.sh_centroids = refs.shN?.[0]?.texture;
@@ -276,9 +284,9 @@ class SogParser {
                 data?.destroy();
                 releaseAll();
             }
-            throw err;
+            callback(`Error preparing gsplat: ${url.original} [${err}]`);
+            return;
         }
-
         if (this._shouldAbort(asset, unloaded)) {
             resource.destroy();
             callback(null, null);

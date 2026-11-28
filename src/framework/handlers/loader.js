@@ -261,21 +261,23 @@ class ResourceLoader {
         } else {
             delete this._cache[key];
         }
-        for (let i = 0; i < this._requests[key].length; i++) {
-            this._requests[key][i](null, result, extra);
-        }
+        const callbacks = this._requests[key];
         delete this._requests[key];
+        for (let i = 0; i < callbacks.length; i++) {
+            callbacks[i](null, result, extra);
+        }
     }
 
     _onFailure(key, err) {
         // include a string-form message so external error reporters (which often JSON.stringify the
         // arguments) get useful context, while keeping the original Error available for dev tools
         console.error(`Failed to load resource [${key}]: ${err?.message ?? err}`, err);
-        if (this._requests[key]) {
-            for (let i = 0; i < this._requests[key].length; i++) {
-                this._requests[key][i](err);
-            }
+        const callbacks = this._requests[key];
+        if (callbacks) {
             delete this._requests[key];
+            for (let i = 0; i < callbacks.length; i++) {
+                callbacks[i](err);
+            }
         }
     }
 

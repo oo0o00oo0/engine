@@ -102,18 +102,14 @@ class GSplatWorld {
     /** @type {GSplatPlacementStateTracker} */
     _stateTracker = new GSplatPlacementStateTracker();
 
-    /** @type {number} */
-    _framesTillFullUpdate = 0;
-
     /**
-     * Latched request for a full LOD update, raised by the 10-frame cadence metronome and cleared
-     * when fulfilled (when the back-pressure gate allows). Decouples "a full update is due" from
-     * "we may run it this frame", so a tick deferred by back-pressure fires on the next available
-     * frame rather than being lost until the next 10-frame mark.
+     * Whether a full update is asked for and not yet run: kept until a frame with sorter capacity
+     * runs it, so nothing asked waits on a frame count.
      *
      * @type {boolean}
+     * @private
      */
-    _lodUpdateRequested = false;
+    _fullUpdateDemanded = true;
 
     /** @type {Vec3} */
     _lastLodCameraPos = new Vec3(Infinity, Infinity, Infinity);
@@ -479,20 +475,10 @@ class GSplatWorld {
             }
         }
 
-        // Cadence: a free-running metronome raises a latched request every 10 frames.
-        if (--this._framesTillFullUpdate <= 0) {
-            this._framesTillFullUpdate = 10;
-            this._lodUpdateRequested = true;
-        }
-
-        // Fulfillment: run the full update when one is requested AND the back-pressure gate allows,
-        // then clear the latch. A tick deferred by back-pressure thus fires on the next available
-        // frame, instead of being lost until the next 10-frame mark.
-        let fullUpdate = false;
-        if (this._lodUpdateRequested && allowLodUpdate) {
-            fullUpdate = true;
-            this._lodUpdateRequested = false;
-        }
+        // a full update runs when asked for, on the first frame with sorter capacity
+        this._fullUpdateDemanded ||= this.fullUpdateWanted(camera);
+        const fullUpdate = this._fullUpdateDemanded && allowLodUpdate;
+        if (fullUpdate) this._fullUpdateDemanded = false;
 
         // when new octree instances are added, we need to evaluate their LOD immediately
         const hasNewInstances = this._hasNewOctreeInstances && allowLodUpdate;
@@ -577,6 +563,13 @@ class GSplatWorld {
             // a non-positive budget means no budget
             const budget = this._gsplat.splatBudget;
             this._enforceBudget(budget > 0 ? budget : Infinity, camera);
+
+            // the placements the LOD changes just made, a switch between loaded files among them,
+            // are taken up by this frame's world state, never left for a later update nothing may ask for
+            for (const [, inst] of this._octreeInstances) {
+                this._layerPlacementsDirty ||= inst.consumeModifiedPlacements();
+                this._placementSetChanged ||= inst.consumePlacementSetChanged();
+            }
         }
 
         // create new world state if needed
@@ -1040,6 +1033,24 @@ class GSplatWorld {
         }
 
         return movedAny;
+    }
+
+    /**
+     * Whether something asks for a full update: loads that ended, an instance whose LOD is asked
+     * again or that moved, the camera's pose past the LOD thresholds, or params awaiting one.
+     *
+     * @param {GraphNode} camera - The primary camera.
+     * @returns {boolean} True if a full update is wanted.
+     * @private
+     */
+    fullUpdateWanted(camera) {
+        if (this._octreeInstances.size === 0) return false;
+        if (this._awaitingLodUpdate) return true;
+        const threshold = this._gsplat.lodUpdateDistance;
+        for (const [, inst] of this._octreeInstances) {
+            if (inst.wantsUpdate() || inst.testMoved(threshold)) return true;
+        }
+        return this.testCameraMovedForLod(camera);
     }
 
     /**

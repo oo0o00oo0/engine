@@ -221,9 +221,14 @@ class GSplatAssetLoader extends GSplatAssetLoaderBase {
             this._urlToAsset.set(url, asset);
         }
 
-        // Attach event listeners
-        asset.once('load', () => this._onAssetLoadSuccess(url, asset));
-        asset.once('error', err => this._onAssetLoadError(url, asset, err));
+        // Attach event listeners; clear the pending error listener on load so a canceled
+        // null-resource load that retries never leaves duplicate error listeners behind.
+        const onError = err => this._onAssetLoadError(url, asset, err, onError);
+        asset.once('load', () => {
+            asset.off('error', onError);
+            this._onAssetLoadSuccess(url, asset);
+        });
+        asset.once('error', onError);
 
         // Start loading the asset
         if (!asset.loaded && !asset.loading) {
@@ -244,6 +249,8 @@ class GSplatAssetLoader extends GSplatAssetLoaderBase {
             return;
         }
 
+        this.settledCount++;
+
         // Remove from currently loading
         this._currentlyLoading.delete(url);
 
@@ -260,9 +267,10 @@ class GSplatAssetLoader extends GSplatAssetLoaderBase {
      * @param {string} url - The URL of the failed asset.
      * @param {Asset} asset - The asset that failed to load.
      * @param {string|Error} err - The error that occurred.
+     * @param {Function} [onError] - The error callback to re-attach on retry.
      * @private
      */
-    _onAssetLoadError(url, asset, err) {
+    _onAssetLoadError(url, asset, err, onError) {
         // Don't process if destroyed, handler removed, or already unloaded
         if (this._destroyed || !this._canLoad() || !this._urlToAsset.has(url)) {
             return;
@@ -285,11 +293,12 @@ class GSplatAssetLoader extends GSplatAssetLoaderBase {
             // two 'load' listeners on this asset, double-invoking _onAssetLoadSuccess on the
             // eventual success.
             Debug.warn(`GSplatAssetLoader: Retrying load for ${url} (attempt ${retryCount + 1}/${this.maxRetries})`);
-            asset.once('error', retryErr => this._onAssetLoadError(url, asset, retryErr));
+            asset.once('error', onError ?? (retryErr => this._onAssetLoadError(url, asset, retryErr)));
             this._registry.load(asset);
         } else {
             // Max retries exceeded
             Debug.error(`GSplatAssetLoader: Failed to load ${url} after ${this.maxRetries} retries: ${err}`);
+            this.settledCount++;
 
             // Remove from currently loading
             this._currentlyLoading.delete(url);
