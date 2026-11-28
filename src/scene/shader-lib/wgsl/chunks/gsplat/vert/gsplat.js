@@ -20,7 +20,7 @@ const discardVec: vec4f = vec4f(0.0, 0.0, 2.0, 1.0);
     varying vLinearDepth: f32;
 #endif
 
-#if defined(GSPLAT_UNIFIED_ID) && defined(PICK_PASS)
+#if (defined(GSPLAT_UNIFIED_ID) || defined(GSPLAT_RENDER_ADDR_PASS)) && defined(PICK_PASS)
     varying @interpolate(flat, either) vPickId: u32;
 #endif
 
@@ -152,7 +152,9 @@ fn vertexMain(input: VertexInput) -> VertexOutput {
         output.vLinearDepth = -center.view.z;
     #endif
 
-    #if defined(GSPLAT_UNIFIED_ID) && defined(PICK_PASS)
+    #if defined(GSPLAT_RENDER_ADDR_PASS) && defined(PICK_PASS)
+        output.vPickId = splat.index;
+    #elif defined(GSPLAT_UNIFIED_ID) && defined(PICK_PASS)
         output.vPickId = loadPcId().r;
     #endif
 

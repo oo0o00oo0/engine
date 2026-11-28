@@ -1,20 +1,30 @@
-import { SEMANTIC_POSITION, CULLFACE_NONE, PIXELFORMAT_RGBA16U } from '../../platform/graphics/constants.js';
+import {
+    SEMANTIC_POSITION, CULLFACE_NONE, PIXELFORMAT_RGBA16U, PIXELFORMAT_RGBA8, FILTER_NEAREST
+} from '../../platform/graphics/constants.js';
 import {
     BLEND_NONE, BLEND_PREMULTIPLIED, BLEND_ADDITIVE, GSPLAT_FORWARD, GSPLAT_SHADOW,
     SHADOWCAMERA_NAME
 } from '../constants.js';
+import { Color } from '../../core/math/color.js';
+import { RenderTarget } from '../../platform/graphics/render-target.js';
+import { Texture } from '../../platform/graphics/texture.js';
 import { ShaderMaterial } from '../materials/shader-material.js';
 import { GSplatResourceBase } from '../gsplat/gsplat-resource-base.js';
 import { MeshInstance } from '../mesh-instance.js';
 import { GSplatRenderer } from './gsplat-renderer.js';
+import { RenderPassGSplatRasterPick } from './render-pass-gsplat-raster-pick.js';
 
 /**
+ * @import { Camera } from '../camera.js'
+ * @import { ForwardRenderer } from '../renderer/forward-renderer.js'
  * @import { StorageBuffer } from '../../platform/graphics/storage-buffer.js'
  * @import { GraphNode } from '../graph-node.js'
  * @import { GraphicsDevice } from '../../platform/graphics/graphics-device.js'
  * @import { Layer } from '../layer.js'
  * @import { GSplatWorkBuffer } from './gsplat-work-buffer.js'
  */
+
+const _pickClearColor = new Color(1, 1, 1, 1);
 
 /**
  * Renders splats from the work buffer using instanced quad rendering.
@@ -48,6 +58,30 @@ class GSplatQuadRenderer extends GSplatRenderer {
 
     /** @private */
     _sourceMaterialVersion = -1;
+
+    /**
+     * Forward renderer reference used to execute the render-address pick pass. Threaded in from
+     * the manager (director.renderer). Null until {@link setForwardRenderer} runs.
+     *
+     * @type {ForwardRenderer|null}
+     * @private
+     */
+    _forwardRenderer = null;
+
+    /** @type {ShaderMaterial|null} @private */
+    _pickMaterial = null;
+
+    /** @type {MeshInstance|null} @private */
+    _pickMeshInstance = null;
+
+    /** @type {Texture|null} @private */
+    _pickTexture = null;
+
+    /** @type {RenderTarget|null} @private */
+    _pickRenderTarget = null;
+
+    /** @type {RenderPassGSplatRasterPick|null} @private */
+    _pickRenderPass = null;
 
     /**
      * @param {GraphicsDevice} device - The graphics device.
@@ -145,11 +179,131 @@ class GSplatQuadRenderer extends GSplatRenderer {
         this._material.destroy();
         this.meshInstance.destroy();
 
+        this._pickMaterial?.destroy();
+        this._pickMeshInstance?.destroy();
+        this._pickRenderTarget?.destroy();
+        this._pickTexture?.destroy();
+        this._pickRenderPass?.destroy();
+
         super.destroy();
     }
 
     get material() {
         return this._material;
+    }
+
+    /**
+     * Threads in the forward renderer used to execute the render-address pick pass.
+     *
+     * @param {ForwardRenderer} renderer - The forward renderer.
+     */
+    setForwardRenderer(renderer) {
+        this._forwardRenderer = renderer;
+    }
+
+    /**
+     * Render-address pick (raster CPU-sort path). Renders the splat geometry into an offscreen
+     * RGBA8 target with each fragment encoding the front-most splat's work-buffer render address
+     * (splat.index), executed immediately so a readback right after returns this pass's result.
+     *
+     * @param {Camera} camera - The internal Camera to pick from.
+     * @param {number} width - Pick target width in pixels.
+     * @param {number} height - Pick target height in pixels.
+     * @param {number} alphaClip - Fragment alpha threshold for this pick pass.
+     * @returns {RenderTarget|null} The pick render target, or null when nothing can be picked.
+     */
+    prepareForPicking(camera, width, height, alphaClip = 0.3) {
+        const forwardRenderer = this._forwardRenderer;
+        if (!forwardRenderer || !camera) return null;
+
+        if (!this.meshInstance.visible || this.meshInstance.instancingCount <= 0) return null;
+
+        const w = Math.max(1, Math.floor(width));
+        const h = Math.max(1, Math.floor(height));
+
+        if (!this._pickTexture) {
+            this._pickTexture = new Texture(this.device, {
+                name: 'GSplatRasterPickAddr',
+                width: w,
+                height: h,
+                format: PIXELFORMAT_RGBA8,
+                mipmaps: false,
+                minFilter: FILTER_NEAREST,
+                magFilter: FILTER_NEAREST
+            });
+            this._pickRenderTarget = new RenderTarget({
+                name: 'GSplatRasterPickRT',
+                colorBuffer: this._pickTexture,
+                depth: false
+            });
+        } else if (this._pickTexture.width !== w || this._pickTexture.height !== h) {
+            this._pickRenderTarget.resize(w, h);
+        }
+
+        if (!this._pickMaterial) {
+            this._pickMaterial = new ShaderMaterial({
+                uniqueName: 'UnifiedSplatRasterPickMaterial',
+                vertexGLSL: '#include "gsplatVS"',
+                fragmentGLSL: '#include "gsplatPS"',
+                vertexWGSL: '#include "gsplatVS"',
+                fragmentWGSL: '#include "gsplatPS"',
+                attributes: {
+                    vertex_position: SEMANTIC_POSITION
+                }
+            });
+
+            this._pickMaterial.setDefine('{GSPLAT_INSTANCE_SIZE}', GSplatResourceBase.instanceSize);
+            this._pickMaterial.setDefine('SH_BANDS', '0');
+            this._pickMaterial.setDefine('GSPLAT_SEPARATE_OPACITY', '');
+            this._pickMaterial.setDefine('DITHER_NONE', '');
+            this._pickMaterial.setDefine('GSPLAT_RENDER_ADDR_PASS', '');
+            this._pickMaterial.setDefine('PICK_CUSTOM_ID', '');
+
+            this._pickMaterial.cull = CULLFACE_NONE;
+            this._pickMaterial.blendType = BLEND_NONE;
+            this._pickMaterial.depthWrite = false;
+            this._pickMaterial.depthTest = false;
+
+            const mesh = this.meshInstance.mesh;
+            this._pickMeshInstance = new MeshInstance(mesh, this._pickMaterial);
+            this._pickMeshInstance.node = this.node;
+            this._pickMeshInstance.setInstancing(true, true);
+            this._pickMeshInstance.cull = false;
+
+            this._pickRenderPass = new RenderPassGSplatRasterPick(this.device, forwardRenderer);
+        }
+
+        this._injectFormatChunksInto(this._pickMaterial);
+        for (const stream of this.workBuffer.format.resourceStreams) {
+            const texture = this.workBuffer.getTexture(stream.name);
+            if (texture) {
+                this._pickMaterial.setParameter(stream.name, texture);
+            }
+        }
+        if (this.device.isWebGPU) {
+            this._pickMaterial.setParameter('splatOrder', this.workBuffer.orderBuffer);
+        } else {
+            this._pickMaterial.setParameter('splatOrder', this.workBuffer.orderTexture);
+        }
+        const colorStream = this.workBuffer.format.getStream('dataColor');
+        this._pickMaterial.setDefine('GSPLAT_COLOR_FLOAT', !!(colorStream && colorStream.format !== PIXELFORMAT_RGBA16U));
+        this._pickMaterial.setDefine('GSPLAT_AA', this._lastAntiAlias);
+        this._pickMaterial.setDefine('GSPLAT_AA_MIXED', this._lastAntiAliasMixed);
+        this._pickMaterial.setParameter('numSplats', this._material.getParameter('numSplats')?.data ?? 0);
+        this._pickMaterial.setParameter('splatTextureSize', this.workBuffer.textureSize);
+        this._pickMaterial.setParameter('minPixelSize', this._material.getParameter('minPixelSize')?.data ?? 2.0);
+        this._pickMaterial.setParameter('antiAliasFilterSize', this._material.getParameter('antiAliasFilterSize')?.data ?? 0.3);
+        this._pickMaterial.setParameter('alphaClip', alphaClip);
+        this._pickMaterial.update();
+
+        this._pickMeshInstance.instancingCount = this.meshInstance.instancingCount;
+
+        this._pickRenderPass.init(this._pickRenderTarget);
+        this._pickRenderPass.setClearColor(_pickClearColor);
+        this._pickRenderPass.update(camera, this._pickMeshInstance);
+        this._pickRenderPass.render();
+
+        return this._pickRenderTarget;
     }
 
     onWorkBufferFormatChanged() {
@@ -214,7 +368,18 @@ class GSplatQuadRenderer extends GSplatRenderer {
      * @private
      */
     _injectFormatChunks() {
-        const chunks = this._material.shaderChunks[this.device.shaderLanguage];
+        this._injectFormatChunksInto(this._material);
+    }
+
+    /**
+     * Injects format shader chunks into the given material. Shared by the forward material and
+     * the render-address pick material so both track work-buffer format / extra-stream changes.
+     *
+     * @param {ShaderMaterial} material - The material to inject chunks into.
+     * @private
+     */
+    _injectFormatChunksInto(material) {
+        const chunks = material.shaderChunks[this.device.shaderLanguage];
         const wbFormat = this.workBuffer.format;
 
         // Use work buffer format for declarations and read code

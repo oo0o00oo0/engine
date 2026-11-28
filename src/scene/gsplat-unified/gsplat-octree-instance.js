@@ -1088,6 +1088,7 @@ class GSplatOctreeInstance {
 
             // create placement (with null resource initially)
             placement = new GSplatPlacement(null, this.placement.node, lodIndex, null, this.placement);
+            placement.fileIndex = fileIndex;
             this.filePlacements[fileIndex] = placement;
 
             // If we scheduled a remove for this file in this update, cancel it

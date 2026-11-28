@@ -51,6 +51,13 @@ class GSplatInfo {
     lodIndex;
 
     /**
+     * File index within the LOD package, or -1 for non-octree (single-file) splats.
+     *
+     * @type {number}
+     */
+    fileIndex = -1;
+
+    /**
      * Unique identifier from the placement, used for picking.
      *
      * @type {number}
@@ -187,6 +194,16 @@ class GSplatInfo {
     getInstanceStreams = null;
 
     /**
+     * Function to get the combined dirty version of the source placement and its parent (when
+     * present), so marking either the parent or a single octree file placement dirty triggers a
+     * work-buffer re-copy for the affected placement(s) alone.
+     *
+     * @type {() => number}
+     * @private
+     */
+    _getDirtyVersion;
+
+    /**
      * Function to get the placement that owns the dirty state - the parent placement for child
      * placements (octree files, environment), the placement itself otherwise. Retrieved live (not
      * snapshotted) so dirty requests raised after this info was created are still observed.
@@ -233,6 +250,7 @@ class GSplatInfo {
         this.resource = resource;
         this.node = placement.node;
         this.lodIndex = placement.lodIndex;
+        this.fileIndex = placement.fileIndex;
         this.placementId = placement.id;
         this.allocId = placement.allocId;
         // Only octree file splats (with octreeNodes) share the parent's bounds group.
@@ -247,6 +265,7 @@ class GSplatInfo {
         this.getWorkBufferModifier = () => placement.workBufferModifier;
         this.getInstanceStreams = () => placement.streams;
         this._getDirtySource = () => placement.parentPlacement ?? placement;
+        this._getDirtyVersion = () => (placement.parentPlacement ? placement.parentPlacement.dirtyVersion + placement.dirtyVersion : placement.dirtyVersion);
         this.octreeNodes = octreeNodes;
         this.nodeInfos = nodeInfos;
 
@@ -471,8 +490,9 @@ class GSplatInfo {
         // (octree files, environment). The last-seen version is tracked here (per consumer), so a
         // single request re-copies every consumer of a shared placement exactly once.
         const source = this._getDirtySource();
-        if (this._lastDirtyVersion !== source.dirtyVersion) {
-            this._lastDirtyVersion = source.dirtyVersion;
+        const dirtyVersion = this._getDirtyVersion();
+        if (this._lastDirtyVersion !== dirtyVersion) {
+            this._lastDirtyVersion = dirtyVersion;
             dirty = true;
         }
         if (source.workBufferUpdate === WORKBUFFER_UPDATE_ALWAYS) {

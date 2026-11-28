@@ -18,6 +18,7 @@ import {
     PROJECTION_ORTHOGRAPHIC
 } from '../constants.js';
 import { getLodDebugColors, lodDebugColorIndex } from './gsplat-lod-colors.js';
+import { ALPHA_VISIBILITY_THRESHOLD } from './constants.js';
 
 /**
  * @import { EventHandle } from '../../core/event-handle.js'
@@ -249,6 +250,14 @@ class GSplatManager {
     _pickParams = /** @type {GSplatRenderViewParams} */ ({});
 
     /**
+     * Render-address pick target from the most recent raster CPU-sort pick dispatch.
+     *
+     * @type {import('../../platform/graphics/render-target.js').RenderTarget|null}
+     * @private
+     */
+    _rasterPickRenderTarget = null;
+
+    /**
      * @param {GraphicsDevice} device - The graphics device.
      * @param {GSplatDirector} director - The director.
      * @param {Layer} layer - The layer.
@@ -396,10 +405,69 @@ class GSplatManager {
      * @returns {import('../mesh-instance.js').MeshInstance|null} The pick mesh instance, or null.
      */
     prepareForPicking(camera, width, height) {
-        if (!this.renderer.usesGpuSort || !camera.node) return null;
+        if (!this.renderer.usesGpuSort) {
+            const quadRenderer = /** @type {GSplatQuadRenderer} */ (this.renderer);
+            const alphaClip = Math.max(ALPHA_VISIBILITY_THRESHOLD, this.gsplat.alphaClip);
+            this._rasterPickRenderTarget = quadRenderer.prepareForPicking(camera, width, height, alphaClip) ?? null;
+            return null;
+        }
+        if (!camera.node) return null;
         const sortedState = this.world.getState(this.world.currentVersion);
         if (!sortedState?.sortedBefore) return null;
         return this.renderer.preparePickingView(this.world, sortedState, this._fillPickParams(camera, width, height));
+    }
+
+    /**
+     * Reads back a w×h rectangle of work-buffer splatIds from the raster CPU-sort pick target.
+     * Callers pass top-left-origin canvas coordinates; the WebGL2 bottom-left Y-flip is applied
+     * internally (returned rows are bottom-up on WebGL2). The 0xffffffff sentinel marks pixels
+     * with no splat.
+     *
+     * @param {number} x - Rect top-left X in canvas pixels.
+     * @param {number} y - Rect top-left Y in canvas pixels.
+     * @param {number} width - Rect width in pixels.
+     * @param {number} height - Rect height in pixels.
+     * @param {{ immediate?: boolean }} [options] - Readback options.
+     * @returns {Promise<Uint32Array|null>} Dense array of packed work-buffer splatIds, or null.
+     */
+    async pickRenderAddrRect(x, y, width, height, options) {
+        if (this.renderer.usesGpuSort) return null;
+
+        const rt = this._rasterPickRenderTarget;
+        const tex = rt?.colorBuffer;
+        if (!rt || !tex) return null;
+
+        let rx = Math.floor(x);
+        let ry = Math.floor(y);
+        let rw = Math.floor(width);
+        let rh = Math.floor(height);
+
+        if (this.device.isWebGL2) {
+            ry = rt.height - (ry + rh);
+        }
+
+        if (rx < 0) {
+            rw += rx;
+            rx = 0;
+        }
+        if (ry < 0) {
+            rh += ry;
+            ry = 0;
+        }
+        if (rx + rw > tex.width) rw = tex.width - rx;
+        if (ry + rh > tex.height) rh = tex.height - ry;
+        if (rw <= 0 || rh <= 0) return null;
+
+        const pixels = await tex.read(rx, ry, rw, rh, { immediate: options?.immediate, renderTarget: rt });
+        if (!pixels || pixels.length < rw * rh * 4) return null;
+
+        const count = rw * rh;
+        const out = new Uint32Array(count);
+        for (let i = 0; i < count; i++) {
+            const p = i * 4;
+            out[i] = (pixels[p + 3] << 24 | pixels[p] << 16 | pixels[p + 1] << 8 | pixels[p + 2]) >>> 0;
+        }
+        return out;
     }
 
     /**
@@ -534,7 +602,9 @@ class GSplatManager {
             // The hybrid renderer creates its own GPU sort resources (radix sorter, projector).
             this.renderer = new GSplatHybridRenderer(this.device, this.node, this.cameraNode, this.layer, workBuffer, this._hybridScratch);
         } else {
-            this.renderer = new GSplatQuadRenderer(this.device, this.node, this.cameraNode, this.layer, workBuffer);
+            const quadRenderer = new GSplatQuadRenderer(this.device, this.node, this.cameraNode, this.layer, workBuffer);
+            quadRenderer.setForwardRenderer(this.director.renderer);
+            this.renderer = quadRenderer;
             this.initCpuSorting();
         }
         this.activeRenderer = mode;

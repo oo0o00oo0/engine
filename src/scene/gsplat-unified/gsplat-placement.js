@@ -62,6 +62,13 @@ class GSplatPlacement {
     lodIndex = 0;
 
     /**
+     * File index within the octree LOD package, or -1 for non-octree placements.
+     *
+     * @type {number}
+     */
+    fileIndex = -1;
+
+    /**
      * Minimum allowed LOD index (inclusive). Clamped to the asset's valid range at use.
      *
      * @private

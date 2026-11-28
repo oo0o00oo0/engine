@@ -33,7 +33,7 @@ varying mediump vec2 gaussianUV;
 // most a few percent elsewhere. See https://github.com/playcanvas/engine/issues/10085
 varying mediump vec4 gaussianColor;
 
-#if defined(GSPLAT_UNIFIED_ID) && defined(PICK_PASS)
+#if (defined(GSPLAT_UNIFIED_ID) || defined(GSPLAT_RENDER_ADDR_PASS)) && defined(PICK_PASS)
     flat varying uint vPickId;
 #endif
 
@@ -87,8 +87,9 @@ void main(void) {
 
     #ifdef PICK_PASS
 
-        #ifdef GSPLAT_UNIFIED_ID
-            // Use component ID from work buffer (passed via varying)
+        #if defined(GSPLAT_UNIFIED_ID) || defined(GSPLAT_RENDER_ADDR_PASS)
+            // Use the ID passed via varying: component pcId (GSPLAT_UNIFIED_ID) or
+            // the work-buffer render address (GSPLAT_RENDER_ADDR_PASS).
             pcFragColor0 = encodePickOutput(vPickId);
         #else
             // Use standard meshInstanceId path
