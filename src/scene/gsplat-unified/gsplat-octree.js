@@ -566,6 +566,35 @@ class GSplatOctree {
     }
 
     /**
+     * Immediately unloads any zero-referenced files in cooldown or memory that no instance
+     * currently requests. Used after narrowing node visibility so excluded tiles leave VRAM
+     * promptly even when rendering is idle-gated.
+     */
+    evictUnreferenced() {
+        if (!this.assetLoader) {
+            return;
+        }
+        this.cooldowns.forEach((_, fileIndex) => {
+            if (this.fileRefCounts[fileIndex] === 0 && this._getRequestPriority(fileIndex) === undefined) {
+                _toDelete.push(fileIndex);
+            }
+        });
+        for (const fileIndex of this.fileResources.keys()) {
+            if (this.fileRefCounts[fileIndex] === 0 &&
+                !this.cooldowns.has(fileIndex) &&
+                this._getRequestPriority(fileIndex) === undefined) {
+                _toDelete.push(fileIndex);
+            }
+        }
+        for (let i = 0; i < _toDelete.length; i++) {
+            const fileIndex = _toDelete[i];
+            this.cooldowns.delete(fileIndex);
+            this.unloadResource(fileIndex);
+        }
+        _toDelete.length = 0;
+    }
+
+    /**
      * Sets whether the splats were trained with anti-aliasing, for the loaded resources and the
      * ones still to load.
      *
@@ -722,8 +751,10 @@ class GSplatOctree {
      * canceling it would waste the transfer if the camera swings back - and if nothing references
      * the file it gets a cooldown, so it is released once the cooldown expires unless it is
      * requested again.
+     * @param {boolean} [unloadWithdrawn] - When true, immediately unload withdrawn downloads that
+     * have zero references instead of waiting on a cooldown.
      */
-    flushRequests() {
+    flushRequests(unloadWithdrawn = false) {
         const changed = this._changedRequests;
         if (changed.size === 0) {
             return;
@@ -735,7 +766,7 @@ class GSplatOctree {
                 if (!this.fileResources.has(fileIndex)) {
                     const priority = this._getRequestPriority(fileIndex);
                     if (priority === undefined) {
-                        this._withdrawRequest(fileIndex, false);
+                        this._withdrawRequest(fileIndex, unloadWithdrawn);
                     } else {
                         _requestOrder.push(fileIndex);
                         _requestPriority.set(fileIndex, priority);

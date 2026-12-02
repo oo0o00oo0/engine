@@ -342,12 +342,45 @@ class GSplatOctreeInstance {
     _retainStamp = null;
 
     /**
-     * Per file, 1 while this instance holds a reference to it in {@link GSplatOctreeInstance#_retained}.
+     * Per-file, 1 while this instance holds a reference to it in {@link GSplatOctreeInstance#_retained}.
      *
      * @type {Uint8Array|null}
      * @private
      */
     _retainHeld = null;
+
+    /**
+     * Optional per-node visibility mask (`0` = excluded, `1` = visible). When null, all nodes
+     * are visible. Kept ancestor-closed so any visible node has visible ancestors.
+     *
+     * @type {Uint8Array|null}
+     */
+    nodeVisibility = null;
+
+    /**
+     * Per-node count of direct visible children when {@link nodeVisibility} is active.
+     *
+     * @type {Int32Array|null}
+     * @private
+     */
+    _visibleChildCount = null;
+
+    /**
+     * Per-node summed splat count of direct visible children when {@link nodeVisibility} is active.
+     *
+     * @type {Float64Array|null}
+     * @private
+     */
+    _visibleChildrenSplats = null;
+
+    /**
+     * Set when node visibility narrows so unreferenced files leave VRAM immediately instead of
+     * waiting for cooldown ticks under idle-gated rendering.
+     *
+     * @type {boolean}
+     * @private
+     */
+    _evictUnreferenced = false;
 
     /**
      * Returns the count of resources pending load or prefetch, including environment if loading.
@@ -459,6 +492,122 @@ class GSplatOctreeInstance {
         // Remove device event listener
         this._deviceLostEvent?.off();
         this._deviceLostEvent = null;
+    }
+
+    /**
+     * Sets a per-node visibility mask (`0` = excluded, non-zero = visible), or `null` to restore
+     * full-octree streaming. Ancestor closure is enforced so any visible node keeps its ancestors
+     * visible for coarse-to-fine fallback while excluded branches consume zero budget, zero
+     * requests, zero work-buffer slots, and evict their unreferenced files promptly.
+     *
+     * @param {Uint8Array|null} mask - Per-node visibility mask or null.
+     */
+    setNodeVisibility(mask) {
+        if (mask === null || mask === undefined) {
+            if (this.nodeVisibility === null) return;
+            this.nodeVisibility = null;
+            this._visibleChildCount = null;
+            this._visibleChildrenSplats = null;
+            this.needsLodUpdate = true;
+            return;
+        }
+
+        const octree = this.octree;
+        const { parentIndex, childStart, childCount, nodeSplats } = octree;
+        const count = octree.nodes.length;
+        const next = new Uint8Array(count);
+        const copyLen = Math.min(count, mask.length);
+        for (let i = 0; i < copyLen; i++) {
+            next[i] = mask[i] ? 1 : 0;
+        }
+
+        // Breadth-first order guarantees parents precede children: propagate visibility upward
+        // and compute per-node visible child counts and splat sums in one reverse pass.
+        const visChildCount = new Int32Array(count);
+        const visChildrenSplats = new Float64Array(count);
+        for (let n = count - 1; n >= 0; n--) {
+            if (next[n]) {
+                const parent = parentIndex[n];
+                if (parent >= 0) {
+                    next[parent] = 1;
+                }
+            }
+            const first = childStart[n];
+            const end = first + childCount[n];
+            let vc = 0;
+            let vs = 0;
+            for (let c = first; c < end; c++) {
+                if (next[c]) {
+                    vc++;
+                    vs += nodeSplats[c];
+                }
+            }
+            visChildCount[n] = vc;
+            visChildrenSplats[n] = vs;
+        }
+
+        // Skip redundant LOD re-evaluations when the normalized mask is unchanged.
+        const prev = this.nodeVisibility;
+        let changed = prev === null || prev.length !== count;
+        let narrowed = prev === null;
+        if (!changed && prev !== null) {
+            for (let i = 0; i < count; i++) {
+                if (prev[i] !== next[i]) {
+                    changed = true;
+                    if (prev[i] && !next[i]) narrowed = true;
+                }
+            }
+        }
+        if (!changed) return;
+
+        this.nodeVisibility = next;
+        this._visibleChildCount = visChildCount;
+        this._visibleChildrenSplats = visChildrenSplats;
+        this.needsLodUpdate = true;
+        if (narrowed) {
+            this._evictUnreferenced = true;
+        }
+    }
+
+    /**
+     * Whether node `n` has at least one visible direct child under the active visibility mask.
+     *
+     * @param {number} n - Node index.
+     * @returns {boolean} True if node `n` can refine into visible children.
+     */
+    hasVisibleChildren(n) {
+        return this._visibleChildCount ? this._visibleChildCount[n] > 0 : this.octree.childCount[n] > 0;
+    }
+
+    /**
+     * Splat-count delta of refining node `n` into its visible children.
+     *
+     * @param {number} n - Node index.
+     * @returns {number} Signed splat delta.
+     */
+    getRefineDelta(n) {
+        const childrenSplats = this._visibleChildrenSplats ? this._visibleChildrenSplats[n] : this.octree.childrenSplats[n];
+        return childrenSplats - this.octree.nodeSplats[n];
+    }
+
+    /**
+     * Whether an immediate eviction of newly unreferenced files is pending.
+     *
+     * @returns {boolean} True when immediate eviction is pending.
+     */
+    hasImmediateEvict() {
+        return this._evictUnreferenced;
+    }
+
+    /**
+     * Consumes and returns the immediate-eviction flag.
+     *
+     * @returns {boolean} True when immediate eviction was requested.
+     */
+    consumeImmediateEvict() {
+        const v = this._evictUnreferenced;
+        this._evictUnreferenced = false;
+        return v;
     }
 
     /**
@@ -667,13 +816,18 @@ class GSplatOctreeInstance {
             const { childStart, childCount, loadedBelow } = this.octree;
             let coverable = this._isTreeNodeLoaded(n);
             if (!coverable && childCount[n] > 0 && loadedBelow[n] > 0) {
+                const vis = this.nodeVisibility;
+                let anyVisibleChild = false;
                 coverable = true;
                 for (let c = childStart[n], end = c + childCount[n]; c < end; c++) {
+                    if (vis && !vis[c]) continue;
+                    anyVisibleChild = true;
                     if (!this._isTreeCoverable(c)) {
                         coverable = false;
                         break;
                     }
                 }
+                if (!anyVisibleChild) coverable = false;
             }
             memo[n] = coverable ? 1 : 0;
             memoStamp[n] = stamp;
@@ -700,13 +854,18 @@ class GSplatOctreeInstance {
             const refines = this.treeRefined[n] === stamp;
             let within = this._isTreeNodeLoaded(n) && (!refines || nodeLevel[n] - this._treeBand(n) <= underfillLimit);
             if (!within && refines) {
+                const vis = this.nodeVisibility;
+                let anyVisibleChild = false;
                 within = true;
                 for (let c = childStart[n], end = c + childCount[n]; c < end; c++) {
+                    if (vis && !vis[c]) continue;
+                    anyVisibleChild = true;
                     if (!this._isTreeWithinLimit(c, underfillLimit)) {
                         within = false;
                         break;
                     }
                 }
+                if (!anyVisibleChild) within = false;
             }
             memo[n] = within ? 1 : 0;
             memoStamp[n] = stamp;
@@ -773,8 +932,10 @@ class GSplatOctreeInstance {
         });
 
         // the top level nodes are stored first
+        const vis = this.nodeVisibility;
         let top = 0;
         for (let n = 0; n < nodes.length && parentIndex[n] < 0; n++) {
+            if (vis && !vis[n]) continue;
             stack[top] = n;
             stackState[top++] = CUT_ACTIVE;
         }
@@ -794,6 +955,7 @@ class GSplatOctreeInstance {
                     drawn[drawnCount++] = n;
                 } else if (loadedBelow[n] > 0) {
                     for (let c = first; c < end; c++) {
+                        if (vis && !vis[c]) continue;
                         stack[top] = c;
                         stackState[top++] = CUT_FALLBACK;
                     }
@@ -809,6 +971,7 @@ class GSplatOctreeInstance {
                     this._requestCutNode(n, this._isTreeCoverable(n) ? LOAD_TIER_SWITCH : LOAD_TIER_VISIBLE);
                     if (loadedBelow[n] > 0) {
                         for (let c = first; c < end; c++) {
+                            if (vis && !vis[c]) continue;
                             stack[top] = c;
                             stackState[top++] = CUT_FALLBACK;
                         }
@@ -819,9 +982,16 @@ class GSplatOctreeInstance {
 
             let allCoverable = true;
             let allWithinLimit = true;
+            let hasVisChild = false;
             for (let c = first; c < end; c++) {
+                if (vis && !vis[c]) continue;
+                hasVisChild = true;
                 if (!this._isTreeCoverable(c)) allCoverable = false;
                 if (!this._isTreeWithinLimit(c, underfillLimit)) allWithinLimit = false;
+            }
+            if (!hasVisChild) {
+                allCoverable = false;
+                allWithinLimit = false;
             }
 
             if (!allWithinLimit && loaded && (nodeLevel[n] - this._treeBand(n) <= underfillLimit || !allCoverable)) {
@@ -829,6 +999,7 @@ class GSplatOctreeInstance {
                 // holds what of them is loaded already
                 drawn[drawnCount++] = n;
                 for (let c = first; c < end; c++) {
+                    if (vis && !vis[c]) continue;
                     if (!this._isTreeWithinLimit(c, underfillLimit) && !this._isTreeNodeLoaded(c)) {
                         this._requestCutNode(c, LOAD_TIER_SWITCH);
                     }
@@ -838,6 +1009,7 @@ class GSplatOctreeInstance {
                 // refine, each child region rendering by its own LOD, or from the finer data below
                 // it where nothing within the limit is loaded
                 for (let c = first; c < end; c++) {
+                    if (vis && !vis[c]) continue;
                     stack[top] = c;
                     stackState[top++] = CUT_ACTIVE;
                 }
@@ -847,6 +1019,7 @@ class GSplatOctreeInstance {
                 this._requestCutNode(n, LOAD_TIER_VISIBLE);
                 if (loadedBelow[n] > 0) {
                     for (let c = first; c < end; c++) {
+                        if (vis && !vis[c]) continue;
                         stack[top] = c;
                         stackState[top++] = CUT_FALLBACK;
                     }
@@ -902,11 +1075,12 @@ class GSplatOctreeInstance {
         }
 
         const previousRetained = /** @type {Int32Array} */ (this._retained);
+        const releaseCooldown = this._evictUnreferenced ? 0 : octree.cooldownTicks;
         for (let i = 0; i < this._retainedCount; i++) {
             const fileIndex = previousRetained[i];
             if (retainStamp[fileIndex] !== stamp) {
                 retainHeld[fileIndex] = 0;
-                octree.decRefCount(fileIndex, octree.cooldownTicks);
+                octree.decRefCount(fileIndex, releaseCooldown);
             }
         }
 
@@ -934,7 +1108,9 @@ class GSplatOctreeInstance {
             }
         }
         if (this.treeRefined[n] === this.treeStamp) {
+            const vis = this.nodeVisibility;
             for (let c = childStart[n], end = c + childCount[n]; c < end; c++) {
+                if (vis && !vis[c]) continue;
                 this._retainRegion(c);
             }
         }

@@ -32,6 +32,7 @@ const _meshInstanceAabb = new BoundingBox();
 const _tempPlacementAabb = new BoundingBox();
 const _cameraDeltas = { translationDelta: 0, refreshAll: false };
 const tempUniqueOctrees = new Set();
+const tempEvictOctrees = new Set();
 const _queuedSplats = new Set();
 const _updatedSplats = [];
 const _splatsWithSH = [];
@@ -651,13 +652,16 @@ class GSplatWorld {
 
         // collect file-release requests from octree instances.
         for (const [, inst] of this._octreeInstances) {
+            const immediate = inst.consumeImmediateEvict();
             if (inst.removedCandidates && inst.removedCandidates.size) {
                 for (const fileIndex of inst.removedCandidates) {
                     // each entry represents a single decRef
                     // pending releases will be applied on first bake/sort for this state
-                    newState.pendingReleases.push([inst.octree, fileIndex]);
+                    newState.pendingReleases.push([inst.octree, fileIndex, immediate]);
                 }
                 inst.removedCandidates.clear();
+            } else if (immediate) {
+                newState.pendingReleases.push([inst.octree, -1, true]);
             }
         }
 
@@ -865,11 +869,23 @@ class GSplatWorld {
         // apply pending file-release requests
         if (worldState.pendingReleases && worldState.pendingReleases.length) {
             const cooldownTicks = this._gsplat.cooldownTicks;
-            for (const [octree, fileIndex] of worldState.pendingReleases) {
-                // decrement once for each staged release; refcount system guards against premature unload
-                octree.decRefCount(fileIndex, cooldownTicks);
+            for (const entry of worldState.pendingReleases) {
+                const octree = entry[0];
+                const fileIndex = entry[1];
+                const immediate = entry[2] === true;
+                if (fileIndex >= 0) {
+                    // decrement once for each staged release; refcount system guards against premature unload
+                    octree.decRefCount(fileIndex, immediate ? 0 : cooldownTicks);
+                }
+                if (immediate) {
+                    tempUniqueOctrees.add(octree);
+                }
             }
             worldState.pendingReleases.length = 0;
+            for (const octree of tempUniqueOctrees) {
+                octree.evictUnreferenced();
+            }
+            tempUniqueOctrees.clear();
         }
     }
 
@@ -919,6 +935,13 @@ class GSplatWorld {
         for (let v = this._currentVersion; v < newVersion; v++) {
             const oldState = this._worldStates.get(v);
             if (oldState) {
+                // preserve any unapplied pendingReleases from skipped states so refcounts never leak
+                if (oldState.pendingReleases && oldState.pendingReleases.length) {
+                    for (let i = 0; i < oldState.pendingReleases.length; i++) {
+                        activeState.pendingReleases.push(oldState.pendingReleases[i]);
+                    }
+                    oldState.pendingReleases.length = 0;
+                }
                 // decrement ref count for all resources in old state
                 for (const splat of oldState.splats) {
                     splat.resource.decRefCount();
@@ -1232,12 +1255,22 @@ class GSplatWorld {
         // worlds of other cameras keep their latest requests, which the octree combines with these.
         for (const [, inst] of this._octreeInstances) {
             const octree = inst.octree;
-            if (!tempUniqueOctrees.has(octree)) {
-                tempUniqueOctrees.add(octree);
-                octree.flushRequests();
+            if (inst.hasImmediateEvict()) {
+                tempEvictOctrees.add(octree);
+            }
+            tempUniqueOctrees.add(octree);
+        }
+        for (const octree of tempUniqueOctrees) {
+            octree.flushRequests(tempEvictOctrees.has(octree));
+        }
+        for (const [, inst] of this._octreeInstances) {
+            if (inst.hasImmediateEvict() && (!inst.removedCandidates || inst.removedCandidates.size === 0)) {
+                inst.consumeImmediateEvict();
+                inst.octree.evictUnreferenced();
             }
         }
         tempUniqueOctrees.clear();
+        tempEvictOctrees.clear();
     }
 
     /**

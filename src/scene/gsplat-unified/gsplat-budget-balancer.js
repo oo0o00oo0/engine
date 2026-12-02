@@ -93,7 +93,9 @@ class GSplatBudgetBalancer {
 
             // the top level nodes are stored first
             const { parentIndex, nodeSplats } = inst.octree;
+            const vis = inst.nodeVisibility;
             for (let n = 0; n < parentIndex.length && parentIndex[n] < 0; n++) {
+                if (vis && !vis[n]) continue;
                 this._visitNode(inst, n);
                 total += nodeSplats[n] + this._scheduleNode(index, inst, n);
             }
@@ -109,7 +111,7 @@ class GSplatBudgetBalancer {
             const index = this._heapInst[0];
             const n = this._heapNode[0];
             const inst = instances[index];
-            const delta = inst.octree.childrenSplats[n] - inst.octree.nodeSplats[n];
+            const delta = inst.getRefineDelta(n);
             if (total + delta > budget) {
                 stop = key;
                 break;
@@ -152,14 +154,13 @@ class GSplatBudgetBalancer {
      * @private
      */
     _scheduleNode(index, inst, n) {
-        const octree = inst.octree;
-        if (octree.childCount[n] === 0) return 0;
+        if (!inst.hasVisibleChildren(n)) return 0;
 
         // the node's level relative to the range, the band it is refined when leaving
-        const band = octree.nodeLevel[n] - inst.rangeMin;
+        const band = inst.octree.nodeLevel[n] - inst.rangeMin;
         if (band <= 0) return 0;
         if (band > inst.rangeMax - inst.rangeMin) {
-            return octree.childrenSplats[n] - octree.nodeSplats[n] + this._refineNode(index, inst, n);
+            return inst.getRefineDelta(n) + this._refineNode(index, inst, n);
         }
 
         this._heapPush(inst.treePosition[n] - band * inst.treeStep, index, n);
@@ -178,8 +179,10 @@ class GSplatBudgetBalancer {
     _refineNode(index, inst, n) {
         inst.treeRefined[n] = inst.treeStamp;
         const { childStart, childCount } = inst.octree;
+        const vis = inst.nodeVisibility;
         let delta = 0;
         for (let c = childStart[n], end = c + childCount[n]; c < end; c++) {
+            if (vis && !vis[c]) continue;
             this._visitNode(inst, c);
             delta += this._scheduleNode(index, inst, c);
         }
