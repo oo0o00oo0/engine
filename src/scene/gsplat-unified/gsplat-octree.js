@@ -257,7 +257,8 @@ class GSplatOctree {
 
     /**
      * @param {string} assetFileUrl - The file URL of the container asset.
-     * @param {Object} data - The parsed JSON data containing info, filenames and tree.
+     * @param {Object} data - The parsed manifest: `lodLevels`, `filenames`, and the nodes as a
+     * `tree`, or as flat arrays in `nodes` (see GSplatOctree#_flattenTree for their names).
      */
     constructor(assetFileUrl, data) {
 
@@ -283,45 +284,22 @@ class GSplatOctree {
                 data.environment;
         }
 
-        // the nodes below the root of the tree, a manifest holding its data in the leaves only
-        // reorganized into a tree first
-        const nodesData = [];
-        this._extractHierarchy((data.hierarchical ? data : buildLodTree(data)).tree, nodesData);
-
-        // Each node holds one level, kept in flat arrays: its file, offset and count, and its bounds.
-        // The other levels a manifest lists for a node only name the level of their file.
-        const nodeCount = nodesData.length;
-        const nodeFile = new Int32Array(nodeCount);
-        const nodeOffset = new Uint32Array(nodeCount);
-        const nodeCountArr = new Float64Array(nodeCount);
-        const boundsFlat = new Float32Array(nodeCount * 6);
-        for (let i = 0; i < nodeCount; i++) {
-            const nodeData = nodesData[i];
-            for (const key in nodeData.lods) {
-                const lodData = nodeData.lods[key];
-                this.files[lodData.file].lodLevel = Number(key);
-            }
-            // A level listed with no splats has nothing to load: give it no file, the same as a
-            // level the manifest omits, so nothing downstream places or fetches it.
-            const lodData = nodeData.lods[this.nodeLevel[i]];
-            const count = lodData?.count || 0;
-            nodeFile[i] = lodData && count > 0 ? lodData.file : -1;
-            nodeOffset[i] = lodData?.offset || 0;
-            nodeCountArr[i] = count;
-            const { min, max } = nodeData.bound;
-            const b = i * 6;
-            boundsFlat[b + 0] = min[0];
-            boundsFlat[b + 1] = min[1];
-            boundsFlat[b + 2] = min[2];
-            boundsFlat[b + 3] = max[0];
-            boundsFlat[b + 4] = max[1];
-            boundsFlat[b + 5] = max[2];
+        // The nodes, breadth first, in flat arrays: a chunk-native store's binary index gives them
+        // as they are (see GSplatChunkStoreParser), a manifest's tree is flattened into them, one
+        // holding its data in the leaves only reorganized into a tree first.
+        const nodes = data.nodes ?? this._flattenTree((data.hierarchical ? data : buildLodTree(data)).tree);
+        this.nodeCount = nodes.level.length;
+        this.parentIndex = nodes.parent;
+        this.childStart = nodes.childStart;
+        this.childCount = nodes.childCount;
+        this.nodeLevel = nodes.level;
+        this.nodeFile = nodes.file;
+        this.nodeOffset = nodes.offset;
+        this.nodeSplats = nodes.splats;
+        this.nodeBoundsMinMax = nodes.bounds;
+        for (let n = 0; n < this.nodeCount; n++) {
+            if (nodes.file[n] >= 0) this.files[nodes.file[n]].lodLevel = nodes.level[n];
         }
-        this.nodeCount = nodeCount;
-        this.nodeFile = nodeFile;
-        this.nodeOffset = nodeOffset;
-        this.nodeSplats = nodeCountArr;
-        this.nodeBoundsMinMax = boundsFlat;
 
         this._initHierarchyCounts();
     }
@@ -440,46 +418,68 @@ class GSplatOctree {
     }
 
     /**
-     * Extracts every node below the root of the tree, breadth first, and fills in the hierarchy
-     * arrays. The root holds no data, its children are the top level nodes. Each node
-     * carries its `level`, the single LOD level of its `lods`.
+     * Flattens a manifest's tree: every node below the root, breadth first, into the arrays the
+     * octree keeps (the root holds no data, its children are the top level nodes). Each node holds
+     * the single LOD level `level` of its `lods`; the other levels a manifest lists for a node only
+     * name the level of their file.
      *
      * @param {Object} tree - The root of the tree.
-     * @param {Array} nodes - Array to collect the nodes.
+     * @returns {{ parent: Int32Array, childStart: Int32Array, childCount: Int32Array, level: Int16Array,
+     * file: Int32Array, offset: Uint32Array, splats: Float64Array, bounds: Float32Array }} The nodes.
      * @private
      */
-    _extractHierarchy(tree, nodes) {
+    _flattenTree(tree) {
+        const nodes = [];
         const parents = [];
         const starts = [];
         const counts = [];
-        const levels = [];
 
         for (const child of tree.children ?? []) {
             nodes.push(child);
             parents.push(-1);
         }
-
         for (let i = 0; i < nodes.length; i++) {
-            const node = nodes[i];
-            const children = node.children ?? [];
+            const children = nodes[i].children ?? [];
             starts.push(nodes.length);
             counts.push(children.length);
-            levels.push(node.level);
             for (const child of children) {
                 nodes.push(child);
                 parents.push(i);
             }
         }
 
-        // the node data is read as the leaf node data of a flat tree
-        for (let i = 0; i < nodes.length; i++) {
-            nodes[i] = { lods: nodes[i].lods ?? {}, bound: nodes[i].bound };
+        const nodeCount = nodes.length;
+        const level = new Int16Array(nodeCount);
+        const file = new Int32Array(nodeCount);
+        const offset = new Uint32Array(nodeCount);
+        const splats = new Float64Array(nodeCount);
+        const bounds = new Float32Array(nodeCount * 6);
+        for (let i = 0; i < nodeCount; i++) {
+            const { lods = {}, bound } = nodes[i];
+            level[i] = nodes[i].level;
+            for (const key in lods) {
+                this.files[lods[key].file].lodLevel = Number(key);
+            }
+            // A level listed with no splats has nothing to load: give it no file, the same as a
+            // level the manifest omits, so nothing downstream places or fetches it.
+            const lodData = lods[level[i]];
+            const count = lodData?.count || 0;
+            file[i] = lodData && count > 0 ? lodData.file : -1;
+            offset[i] = lodData?.offset || 0;
+            splats[i] = count;
+            bounds.set(bound.min, i * 6);
+            bounds.set(bound.max, i * 6 + 3);
         }
-
-        this.parentIndex = Int32Array.from(parents);
-        this.childStart = Int32Array.from(starts);
-        this.childCount = Int32Array.from(counts);
-        this.nodeLevel = Int16Array.from(levels);
+        return {
+            parent: Int32Array.from(parents),
+            childStart: Int32Array.from(starts),
+            childCount: Int32Array.from(counts),
+            level,
+            file,
+            offset,
+            splats,
+            bounds
+        };
     }
 
     getFileResource(fileIndex) {

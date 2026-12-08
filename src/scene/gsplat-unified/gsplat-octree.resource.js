@@ -62,7 +62,8 @@ class GSplatOctreeResource {
     constructor(assetFileUrl, data, assetLoader) {
         this.octree = new GSplatOctree(assetFileUrl, data);
         this.octree.assetLoader = assetLoader;
-        this._aabb.setMinMax(new Vec3(data.tree.bound.min), new Vec3(data.tree.bound.max));
+        const bound = data.bound ?? data.tree.bound;
+        this._aabb.setMinMax(new Vec3(bound.min), new Vec3(bound.max));
         this.data = data;
         // Tree hierarchy is fully consumed by GSplatOctree above; null it out so this
         // retained reference doesn't keep the (typically large) tree data alive.

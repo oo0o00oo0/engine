@@ -1,3 +1,4 @@
+import { GSplatChunkStoreParser } from '../parsers/gsplat-chunk-store.js';
 import { GSplatLcc2Parser } from '../parsers/gsplat-lcc2.js';
 import { GSplatOctreeParser } from '../parsers/gsplat-octree.js';
 import { PlyParser } from '../parsers/ply.js';
@@ -12,8 +13,8 @@ import { ResourceHandler } from './handler.js';
 
 /**
  * Resource handler for the `gsplat` asset type. Loads Gaussian splat scenes from PLY files, SOG
- * files and SOG bundles, and level-of-detail scenes from their octree metadata or XGRIDS LCC2
- * files, into a Gaussian splat resource. SPZ files are supported once the `SpzParser` shipped
+ * files and SOG bundles, and level-of-detail scenes from their octree metadata, XGRIDS LCC2
+ * files or a chunk-native store's binary index, into a Gaussian splat resource. SPZ files are supported once the `SpzParser` shipped
  * in `playcanvas/scripts/esm/parsers/spz-parser.mjs` is registered with
  * {@link ResourceHandler#addParser}.
  *
@@ -50,6 +51,7 @@ class GSplatHandler extends ResourceHandler {
         this.addParser(new SogParser(app));             // .json (SOG meta)
         this.addParser(new GSplatOctreeParser(app));    // lod-meta.json
         this.addParser(new GSplatLcc2Parser(app));      // .lcc2
+        this.addParser(new GSplatChunkStoreParser(app)); // index.bin of a chunk-native store
     }
 }
 
