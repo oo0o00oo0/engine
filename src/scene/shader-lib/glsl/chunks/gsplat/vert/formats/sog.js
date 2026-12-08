@@ -4,6 +4,12 @@ export default /* glsl */`
 uniform vec3 means_mins;
 uniform vec3 means_maxs;
 
+#if defined(SOG_POINTS) || defined(SOG_NO_COLOR)
+    // a form without the shape or the colour: one size, and one colour
+    uniform float sog_point_size;
+    uniform vec3 sog_point_color;
+#endif
+
 #if SOG_VERSION < 2
     // V1: linear min/max dequantization (no codebooks)
     uniform vec3 scales_mins;
@@ -36,6 +42,10 @@ vec3 getCenter() {
     return sign(v) * (exp(abs(v)) - 1.0);
 }
 
+#ifdef SOG_POINTS
+vec4 getRotation() { return vec4(1.0, 0.0, 0.0, 0.0); }
+vec3 getScale() { return vec3(sog_point_size); }
+#else
 #if SOG_VERSION >= 3
 // decode rotation quaternion from a 24-bit exponential map in the quats rgb channels:
 // p = (b - 128) / 127, q = (cos t, sin t * p / |p|), t = |p| * pi / 2
@@ -70,9 +80,13 @@ vec3 getScale() {
     #endif
     return exp(logS);
 }
+#endif
 
 #endif
 
+#ifdef SOG_NO_COLOR
+vec4 getColor() { return vec4(sog_point_color, 1.0); }
+#else
 vec4 getColor() {
     vec4 c = texelFetch(sh0, splat.uv, 0);
     #if SOG_VERSION >= 2
@@ -91,8 +105,13 @@ vec4 getColor() {
         float logitAlpha = mix(sh0_mins.w, sh0_maxs.w, c.w);
         float alpha = 1.0 / (1.0 + exp(-logitAlpha));
     #endif
+    #ifdef SOG_POINTS
+        // a point is opaque
+        alpha = 1.0;
+    #endif
     return vec4(vec3(0.5) + rgb * SH_C0, alpha);
 }
+#endif
 
 #include "gsplatSogSHVS"
 `;

@@ -542,13 +542,17 @@ class GSplatSogData {
         const { scales, sh0, shN } = this.meta;
 
         // scales and sh0 codebooks are mandatory for V2/V3; shN only present when SH > 0
-        const scalesCb = scales.codebook;
-        const sh0Cb = sh0.codebook;
+        const scalesCb = scales?.codebook;
+        const sh0Cb = sh0?.codebook;
         const shNCb = shN?.codebook;
 
         const data = new Float32Array(256 * 4);
-        for (let i = 0; i < 256; i++) data[i * 4]     = scalesCb[i];
-        for (let i = 0; i < 256; i++) data[i * 4 + 1] = sh0Cb[i];
+        if (scalesCb) {
+            for (let i = 0; i < 256; i++) data[i * 4]     = scalesCb[i];
+        }
+        if (sh0Cb) {
+            for (let i = 0; i < 256; i++) data[i * 4 + 1] = sh0Cb[i];
+        }
         if (shNCb) {
             for (let i = 0; i < 256; i++) data[i * 4 + 2] = shNCb[i];
         }

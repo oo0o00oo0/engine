@@ -13,8 +13,7 @@ import { WORKBUFFER_UPDATE_ALWAYS } from '../constants.js';
  * @import { GSplatPlacement } from "./gsplat-placement.js"
  * @import { GSplatStreams } from "../gsplat/gsplat-streams.js"
  * @import { GraphNode } from '../graph-node.js';
- * @import { GSplatOctreeNode } from './gsplat-octree-node.js';
- * @import { NodeInfo } from './gsplat-octree-instance.js';
+ * @import { GSplatOctreeInstance } from './gsplat-octree-instance.js';
  * @import { ScopeId } from '../../platform/graphics/scope-id.js';
  */
 
@@ -106,7 +105,7 @@ class GSplatInfo {
 
     /**
      * Per-interval allocation IDs for persistent tracking. Parallel to intervals: for octree
-     * splats each entry is the NodeInfo.allocId for that interval's node; for non-octree
+     * splats each entry is the allocation id of that interval's node; for non-octree
      * splats this has one entry equal to this.allocId.
      *
      * @type {number[]}
@@ -123,6 +122,12 @@ class GSplatInfo {
 
     /** @type {Mat4} */
     previousWorldTransform = new Mat4();
+
+    /**
+     * Whether the last {@link GSplatInfo#update} saw the world matrix change. A re-copy that
+     * changes no matrix moves no splat, so it needs no new order.
+     */
+    movedLastUpdate = false;
 
     /** @type {BoundingBox} */
     aabb = new BoundingBox();
@@ -152,20 +157,12 @@ class GSplatInfo {
     boundsBaseIndex = 0;
 
     /**
-     * Octree nodes array reference for writing bounding sphere data. Set when the GSplatInfo
-     * is created from an octree placement.
+     * The octree instance an octree file's splat belongs to, for its per-node state and its
+     * octree's node bounds. Null for non-octree splats.
      *
-     * @type {GSplatOctreeNode[]|null}
+     * @type {GSplatOctreeInstance|null}
      */
-    octreeNodes = null;
-
-    /**
-     * Per-node info array from the octree instance, providing allocId for each node.
-     * Indexed by nodeIndex. Null for non-octree splats.
-     *
-     * @type {NodeInfo[]|null}
-     */
-    nodeInfos = null;
+    octreeInstance = null;
 
     /** @type {number} */
     colorAccumulatedTranslation = 0;
@@ -239,10 +236,10 @@ class GSplatInfo {
      * @param {GSplatPlacement} placement - The placement of the splat. Do not store it - snapshot
      * its data instead, as the placement is mutated for future world states while this info still
      * renders. Only shader configuration and dirty state may be read live, via accessor closures.
-     * @param {GSplatOctreeNode[]|null} [octreeNodes] - Octree nodes for bounds lookup.
-     * @param {NodeInfo[]|null} [nodeInfos] - Per-node info array from octree instance.
+     * @param {GSplatOctreeInstance|null} [octreeInstance] - The octree instance of an octree
+     * file's placement.
      */
-    constructor(device, resource, placement, octreeNodes = null, nodeInfos = null) {
+    constructor(device, resource, placement, octreeInstance = null) {
         Debug.assert(resource);
         Debug.assert(placement);
 
@@ -253,10 +250,10 @@ class GSplatInfo {
         this.fileIndex = placement.fileIndex;
         this.placementId = placement.id;
         this.allocId = placement.allocId;
-        // Only octree file splats (with octreeNodes) share the parent's bounds group.
+        // Only octree file splats share the parent's bounds group.
         // Other child placements (e.g. environment) have independent bounds and must
         // use their own allocId.
-        this.parentPlacementId = (octreeNodes && placement.parentPlacement) ?
+        this.parentPlacementId = (octreeInstance && placement.parentPlacement) ?
             placement.parentPlacement.allocId :
             placement.allocId;
         this.numSplats = resource.numSplats;
@@ -266,8 +263,7 @@ class GSplatInfo {
         this.getInstanceStreams = () => placement.streams;
         this._getDirtySource = () => placement.parentPlacement ?? placement;
         this._getDirtyVersion = () => (placement.parentPlacement ? placement.parentPlacement.dirtyVersion + placement.dirtyVersion : placement.dirtyVersion);
-        this.octreeNodes = octreeNodes;
-        this.nodeInfos = nodeInfos;
+        this.octreeInstance = octreeInstance;
 
         this.updateIntervals(placement.intervals);
     }
@@ -336,18 +332,18 @@ class GSplatInfo {
                 this.intervals[k++] = interval.y + 1;
                 totalCount += (interval.y - interval.x + 1);
 
-                if (this.nodeInfos) {
-                    this.intervalAllocIds.push(this.nodeInfos[nodeIndex].allocId);
+                if (this.octreeInstance) {
+                    this.intervalAllocIds.push(this.octreeInstance.nodeAllocId[nodeIndex]);
                     this.intervalNodeIndices.push(nodeIndex);
                 }
             }
 
-            if (this.octreeNodes) {
+            if (this.octreeInstance) {
                 // Octree: always keep intervals (even when fully loaded) so each node
                 // maintains its own non-contiguous offset in the work buffer.
                 // numBoundsEntries covers ALL nodes for stable boundsBaseIndex across LOD changes.
                 this.activeSplats = totalCount;
-                this.numBoundsEntries = this.octreeNodes.length;
+                this.numBoundsEntries = this.octreeInstance.octree.nodeCount;
             } else if (totalCount === this.numSplats) {
                 // Non-octree: clear intervals when they cover the full range
                 this.intervals.length = 0;
@@ -482,6 +478,7 @@ class GSplatInfo {
         if (worldMatrixChanged) {
             this.previousWorldTransform.copy(worldMatrix);
         }
+        this.movedLastUpdate = worldMatrixChanged;
 
         let dirty = worldMatrixChanged;
 
@@ -519,13 +516,16 @@ class GSplatInfo {
      * @param {number} offset - The float offset to start writing at.
      */
     writeBoundsSpheres(data, offset) {
-        if (this.octreeNodes) {
-            for (let i = 0; i < this.octreeNodes.length; i++) {
-                const s = this.octreeNodes[i].boundingSphere;
-                data[offset++] = s.x;
-                data[offset++] = s.y;
-                data[offset++] = s.z;
-                data[offset++] = s.w;
+        if (this.octreeInstance) {
+            const { nodeCount, nodeBoundsMinMax: bf } = this.octreeInstance.octree;
+            for (let i = 0, b = 0; i < nodeCount; i++, b += 6) {
+                const hx = 0.5 * (bf[b + 3] - bf[b]);
+                const hy = 0.5 * (bf[b + 4] - bf[b + 1]);
+                const hz = 0.5 * (bf[b + 5] - bf[b + 2]);
+                data[offset++] = bf[b] + hx;
+                data[offset++] = bf[b + 1] + hy;
+                data[offset++] = bf[b + 2] + hz;
+                data[offset++] = Math.sqrt(hx * hx + hy * hy + hz * hz);
             }
         } else {
             // Non-octree: single sphere from resource AABB

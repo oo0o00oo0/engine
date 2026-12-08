@@ -156,6 +156,12 @@ class GSplatBudgetBalancer {
     _scheduleNode(index, inst, n) {
         if (!inst.hasVisibleChildren(n)) return 0;
 
+        // a plan is drawn as given: every visible node with visible children is refined, whatever
+        // the distance or the budget
+        if (inst.plan) {
+            return inst.getRefineDelta(n) + this._refineNode(index, inst, n);
+        }
+
         // the node's level relative to the range, the band it is refined when leaving
         const band = inst.octree.nodeLevel[n] - inst.rangeMin;
         if (band <= 0) return 0;

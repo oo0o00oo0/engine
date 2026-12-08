@@ -9,6 +9,7 @@ import { GSplatPlacement } from './gsplat-placement.js';
 import { GsplatAllocId } from './gsplat-alloc-id.js';
 import { getLodDebugColors, lodDebugColorIndex } from './gsplat-lod-colors.js';
 import { GSPLAT_DEBUG_NODE_AABBS, PROJECTION_ORTHOGRAPHIC } from '../constants.js';
+import { GSPLAT_LOAD_BAND } from './constants.js';
 
 /**
  * @import { GraphicsDevice } from '../../platform/graphics/graphics-device.js'
@@ -21,6 +22,9 @@ const _invWorldMat = new Mat4();
 
 const _tempCompletedUrls = [];
 const _tempDebugAabb = new BoundingBox();
+const _tempDebugNodeAabb = new BoundingBox();
+const _tempDebugMin = new Vec3();
+const _tempDebugMax = new Vec3();
 const _debugWaitingColor = new Color(0.45, 0.45, 0.45);
 
 // tan(22.5deg) for the engine's default 45-degree vertical FOV, used as the FOV compensation reference
@@ -36,52 +40,6 @@ const LOAD_TIER_VISIBLE = 2;
 // ancestor renders is never reached.
 const CUT_ACTIVE = 1;       // the node's region renders as its LOD asks for
 const CUT_FALLBACK = 2;     // the node's region renders whatever is loaded, until an ancestor loads
-
-/**
- * Stores LOD state for a single octree node.
- *
- * @ignore
- */
-class NodeInfo {
-    /**
-     * Current LOD index being rendered. -1 indicates node is not visible.
-     */
-    currentLod = -1;
-
-    /**
-     * Squared world-space distance from the camera to this node, with the FOV compensation and
-     * the behind-camera penalty folded in. The only way camera position influences LOD selection,
-     * and what orders loads of the same LOD level within a priority tier. Kept squared so the
-     * per-node pass needs no square root - every consumer works in squared or log space.
-     */
-    worldDistanceSq = 0;
-
-    /**
-     * Accumulated camera translation for SH color update threshold tracking.
-     */
-    colorAccumulatedTranslation = 0;
-
-    /**
-     * Back-reference to owning GSplatOctreeInstance.
-     *
-     * @type {GSplatOctreeInstance|null}
-     */
-    inst = null;
-
-    /**
-     * Unique allocation identifier for persistent work buffer allocation tracking.
-     *
-     * @type {number}
-     */
-    allocId = GsplatAllocId.get();
-
-    /**
-     * Resets the rendered LOD to -1 (invisible).
-     */
-    resetLod() {
-        this.currentLod = -1;
-    }
-}
 
 class GSplatOctreeInstance {
     /** @type {GSplatOctree} */
@@ -106,11 +64,33 @@ class GSplatOctreeInstance {
     device;
 
     /**
-     * Array of NodeInfo instances, one per octree node.
+     * Per node, the LOD level being rendered, -1 when not rendered.
      *
-     * @type {NodeInfo[]}
+     * @type {Int8Array}
      */
-    nodeInfos;
+    nodeLod;
+
+    /**
+     * Per node, the squared world-space distance from the camera, with the FOV compensation and
+     * the behind-camera penalty folded in, see {@link GSplatOctreeInstance#measureTreeNode}.
+     *
+     * @type {Float64Array}
+     */
+    nodeDistSq;
+
+    /**
+     * Per node, the camera translation accumulated for the SH colour update threshold.
+     *
+     * @type {Float32Array}
+     */
+    nodeColorTranslation;
+
+    /**
+     * Per node, its allocation identifier for persistent work buffer allocation tracking.
+     *
+     * @type {Uint32Array}
+     */
+    nodeAllocId;
 
     /**
      * Array of current placements per file. Index is fileIndex, value is GSplatPlacement or null.
@@ -143,6 +123,14 @@ class GSplatOctreeInstance {
      * Maximum allowed LOD index for this instance, clamped to valid octree bounds.
      */
     rangeMax = 0;
+
+    /**
+     * The plan this instance draws, see {@link GSplatOctreeInstance#setPlan}, or null when it
+     * chooses detail by distance and budget.
+     *
+     * @type {{ priority: ArrayLike<number>|null, floor: boolean }|null}
+     */
+    plan = null;
 
     /**
      * Previous node position at which LOD was last updated. This is used to determine if LOD needs
@@ -424,13 +412,13 @@ class GSplatOctreeInstance {
         this.octree = octree;
         this.placement = placement;
 
-        // Initialize nodeInfos array with NodeInfo instances for all nodes
-        this.nodeInfos = new Array(octree.nodes.length);
-        for (let i = 0; i < octree.nodes.length; i++) {
-            const nodeInfo = new NodeInfo();
-            nodeInfo.inst = this;
-
-            this.nodeInfos[i] = nodeInfo;
+        const nodeCount = octree.nodeCount;
+        this.nodeLod = new Int8Array(nodeCount).fill(-1);
+        this.nodeDistSq = new Float64Array(nodeCount);
+        this.nodeColorTranslation = new Float32Array(nodeCount);
+        this.nodeAllocId = new Uint32Array(nodeCount);
+        for (let i = 0; i < nodeCount; i++) {
+            this.nodeAllocId[i] = GsplatAllocId.get();
         }
 
         // Initialize file placements array
@@ -514,7 +502,7 @@ class GSplatOctreeInstance {
 
         const octree = this.octree;
         const { parentIndex, childStart, childCount, nodeSplats } = octree;
-        const count = octree.nodes.length;
+        const count = octree.nodeCount;
         const next = new Uint8Array(count);
         const copyLen = Math.min(count, mask.length);
         for (let i = 0; i < copyLen; i++) {
@@ -566,6 +554,59 @@ class GSplatOctreeInstance {
         this.needsLodUpdate = true;
         if (narrowed) {
             this._evictUnreferenced = true;
+        }
+    }
+
+    /**
+     * Hands this instance a plan to draw as given, or null to go back to choosing detail by
+     * distance and budget. A plan names the nodes that may draw; the instance then draws exactly
+     * the visible nodes with no visible children, so the planner sets each region's level, and the
+     * splat count, by where it ends the visible part of each path. Nothing is drawn finer than
+     * planned at any time: while a planned node loads, the finest loaded node above it draws in its
+     * place. Loads go straight to the planned nodes, the levels in between are never fetched.
+     *
+     * @param {object|null} plan - The plan, or null.
+     * @param {Uint8Array} plan.visibility - Per node, non-zero when it may draw, see
+     * {@link GSplatOctreeInstance#setNodeVisibility}.
+     * @param {ArrayLike<number>} [plan.priority] - Per node, its load band: a higher band loads
+     * first, whatever its level or distance. A file shared by several nodes takes the highest.
+     * @param {ArrayLike<number>} [plan.form] - Per node, the form it draws in, one of
+     * GSPLAT_FORM_*. A file takes the richest form of the nodes the plan loads from it (those it
+     * draws, and its floor), and loads the parts of that form alone; a loaded file draws as it is
+     * until its new form has loaded. When omitted, the files keep the forms they have.
+     * @param {boolean} [plan.floor] - Whether each visible top level node is loaded and kept as
+     * well, so its region always has something loaded to draw while a planned node loads.
+     * Defaults to true.
+     */
+    setPlan(plan) {
+        if (!plan) {
+            if (this.plan) {
+                this.plan = null;
+                this.setNodeVisibility(null);
+                this.needsLodUpdate = true;
+            }
+            return;
+        }
+        this.plan = { priority: plan.priority ?? null, floor: plan.floor ?? true };
+        this.setNodeVisibility(plan.visibility);
+        this.needsLodUpdate = true;
+
+        if (plan.form) {
+            // a file takes the forms of the nodes the plan loads from it: those it draws, and the
+            // top level nodes under the floor; the visible nodes in between are never loaded
+            const octree = this.octree;
+            const { nodeCount, nodeFile, parentIndex } = octree;
+            const floor = this.plan.floor;
+            const forms = new Uint8Array(octree.files.length);
+            for (let n = 0; n < nodeCount; n++) {
+                const fileIndex = nodeFile[n];
+                if (fileIndex === -1 || !plan.visibility[n]) continue;
+                if (this.hasVisibleChildren(n) && !(floor && parentIndex[n] < 0)) continue;
+                if (plan.form[n] > forms[fileIndex]) forms[fileIndex] = plan.form[n];
+            }
+            for (let fileIndex = 0; fileIndex < forms.length; fileIndex++) {
+                if (forms[fileIndex]) octree.setFileForm(fileIndex, forms[fileIndex]);
+            }
         }
     }
 
@@ -633,9 +674,7 @@ class GSplatOctreeInstance {
         this.prefetchPending.clear();
 
         // Reset all nodes to invisible
-        for (const nodeInfo of this.nodeInfos) {
-            nodeInfo.resetLod();
-        }
+        this.nodeLod.fill(-1);
         this._drawnCount = 0;
 
         // Clean up environment if present
@@ -675,17 +714,56 @@ class GSplatOctreeInstance {
      * @private
      */
     _requestCutNode(nodeIndex, tier) {
-        const fileIndex = this.octree.nodes[nodeIndex].lods[this.octree.nodeLevel[nodeIndex]].fileIndex;
+        const fileIndex = this.octree.nodeFile[nodeIndex];
         if (fileIndex === -1) return;
 
         Debug.call(() => {
-            this._debugWaiting ??= new Int32Array(this.octree.nodes.length);
+            this._debugWaiting ??= new Int32Array(this.octree.nodeCount);
             this._debugWaiting[this._debugWaitingCount++] = nodeIndex;
         });
 
-        const distanceRank = 1 / (1 + Math.max(this.nodeInfos[nodeIndex].worldDistanceSq, 1e-12));
-        if (!this.requestFile(fileIndex, tier, distanceRank)) {
+        const distanceRank = 1 / (1 + Math.max(this.nodeDistSq[nodeIndex], 1e-12));
+        const band = this.plan?.priority ? this.plan.priority[nodeIndex] : 0;
+        if (!this.requestFile(fileIndex, tier, distanceRank, band)) {
             this.prefetchPending.add(fileIndex);
+        }
+    }
+
+    /**
+     * Requests the nodes a plan draws in the region of a node the cut reached: every node on the
+     * way down that the cut does not refine and is not loaded. The levels in between are not
+     * requested.
+     *
+     * @param {number} n - A node the cut reached.
+     * @param {number} tier - The load tier.
+     * @private
+     */
+    _requestPlanned(n, tier) {
+        if (this.treeRefined[n] !== this.treeStamp) {
+            if (!this._isTreeNodeLoaded(n)) this._requestCutNode(n, tier);
+            return;
+        }
+        const { childStart, childCount } = this.octree;
+        const vis = this.nodeVisibility;
+        for (let c = childStart[n], end = c + childCount[n]; c < end; c++) {
+            if (vis && !vis[c]) continue;
+            this._requestPlanned(c, tier);
+        }
+    }
+
+    /**
+     * Requests what the region of a node the cut refines is waiting for: under a plan the nodes it
+     * draws there, otherwise the node's children, one level at a time.
+     *
+     * @param {number} c - A child of a node the cut refines.
+     * @param {number} tier - The load tier.
+     * @private
+     */
+    _requestBelow(c, tier) {
+        if (this.plan) {
+            this._requestPlanned(c, tier);
+        } else if (!this._isTreeNodeLoaded(c)) {
+            this._requestCutNode(c, tier);
         }
     }
 
@@ -698,7 +776,7 @@ class GSplatOctreeInstance {
      */
     beginTreeCut(step, offset) {
         if (!this.treeRefined) {
-            const count = this.octree.nodes.length;
+            const count = this.octree.nodeCount;
             this.treeRefined = new Uint32Array(count);
             this.treePosition = new Float64Array(count);
             this._treeLoadedStamp = new Uint32Array(count);
@@ -772,10 +850,10 @@ class GSplatOctreeInstance {
 
         let value = distanceSq * penaltyFactor * penaltyFactor * this._distanceScaleSq;
         const parent = this.octree.parentIndex[n];
-        if (parent >= 0 && value < this.nodeInfos[parent].worldDistanceSq) {
-            value = this.nodeInfos[parent].worldDistanceSq;
+        if (parent >= 0 && value < this.nodeDistSq[parent]) {
+            value = this.nodeDistSq[parent];
         }
-        this.nodeInfos[n].worldDistanceSq = value;
+        this.nodeDistSq[n] = value;
         return value;
     }
 
@@ -793,7 +871,7 @@ class GSplatOctreeInstance {
         const memoStamp = /** @type {Uint32Array} */ (this._treeLoadedStamp);
         if (memoStamp[n] !== stamp) {
             const octree = this.octree;
-            const fileIndex = octree.nodes[n].lods[octree.nodeLevel[n]].fileIndex;
+            const fileIndex = octree.nodeFile[n];
             memo[n] = fileIndex === -1 || octree.pollFileResource(fileIndex) ? 1 : 0;
             memoStamp[n] = stamp;
         }
@@ -918,7 +996,7 @@ class GSplatOctreeInstance {
      */
     _applyTreeCut(underfillLimit) {
         const octree = this.octree;
-        const { nodes, parentIndex, childStart, childCount, nodeLevel, loadedBelow } = octree;
+        const { nodeCount, nodeFile, parentIndex, childStart, childCount, nodeLevel, loadedBelow } = octree;
         const stamp = this.treeStamp;
         const refined = /** @type {Uint32Array} */ (this.treeRefined);
         const stack = /** @type {Int32Array} */ (this._treeStack);
@@ -933,8 +1011,9 @@ class GSplatOctreeInstance {
 
         // the top level nodes are stored first
         const vis = this.nodeVisibility;
+        const floor = this.plan?.floor ?? false;
         let top = 0;
-        for (let n = 0; n < nodes.length && parentIndex[n] < 0; n++) {
+        for (let n = 0; n < nodeCount && parentIndex[n] < 0; n++) {
             if (vis && !vis[n]) continue;
             stack[top] = n;
             stackState[top++] = CUT_ACTIVE;
@@ -946,6 +1025,16 @@ class GSplatOctreeInstance {
             const first = childStart[n];
             const end = first + childCount[n];
             const loaded = this._isTreeNodeLoaded(n);
+
+            // a plan's floor: a top level node the cut refines stays loaded, so its region has
+            // something to draw whenever the plan moves it to a node that is not loaded yet
+            if (floor && parentIndex[n] < 0 && refined[n] === stamp) {
+                if (loaded) {
+                    this._retainNode(n);
+                } else {
+                    this._requestCutNode(n, this._isTreeCoverable(n) ? LOAD_TIER_PREFETCH : LOAD_TIER_VISIBLE);
+                }
+            }
 
             // a region with no node loaded yet renders whatever is loaded below it, measured as the
             // allocator measures the nodes it reaches, for the distance others read off it
@@ -1000,8 +1089,8 @@ class GSplatOctreeInstance {
                 drawn[drawnCount++] = n;
                 for (let c = first; c < end; c++) {
                     if (vis && !vis[c]) continue;
-                    if (!this._isTreeWithinLimit(c, underfillLimit) && !this._isTreeNodeLoaded(c)) {
-                        this._requestCutNode(c, LOAD_TIER_SWITCH);
+                    if (!this._isTreeWithinLimit(c, underfillLimit)) {
+                        this._requestBelow(c, LOAD_TIER_SWITCH);
                     }
                     this._retainRegion(c);
                 }
@@ -1015,8 +1104,16 @@ class GSplatOctreeInstance {
                 }
             } else {
                 // only a top level node gets here, with nothing to render in its place: what is
-                // loaded below it renders until it loads
-                this._requestCutNode(n, LOAD_TIER_VISIBLE);
+                // loaded below it renders until it loads. A plan asks for the nodes it draws there
+                // as well, and for the top level node itself only as its floor (above)
+                if (this.plan) {
+                    for (let c = first; c < end; c++) {
+                        if (vis && !vis[c]) continue;
+                        this._requestPlanned(c, LOAD_TIER_VISIBLE);
+                    }
+                } else {
+                    this._requestCutNode(n, LOAD_TIER_VISIBLE);
+                }
                 if (loadedBelow[n] > 0) {
                     for (let c = first; c < end; c++) {
                         if (vis && !vis[c]) continue;
@@ -1029,20 +1126,33 @@ class GSplatOctreeInstance {
 
         // Apply: the nodes the cut renders first, so a file whose ranges move between nodes keeps
         // its placement, then hide the nodes it no longer renders.
-        const nodeInfos = this.nodeInfos;
+        const nodeLod = this.nodeLod;
         const drawStamp = /** @type {Uint32Array} */ (this._drawStamp);
         for (let i = 0; i < drawnCount; i++) {
             const n = drawn[i];
             drawStamp[n] = stamp;
             const level = nodeLevel[n];
-            const info = nodeInfos[n];
-            if (info.currentLod !== level) {
-                const fileIndex = nodes[n].lods[level].fileIndex;
+            if (nodeLod[n] !== level) {
+                const fileIndex = nodeFile[n];
                 if (fileIndex !== -1) {
                     this.incrementFileRef(fileIndex, n, level);
                     if (this.filePlacements[fileIndex]?.resource) {
-                        info.currentLod = level;
+                        nodeLod[n] = level;
                     }
+                }
+            }
+
+            // a file that changed form draws from the resource it has until the new form loads,
+            // and from the new one from then on. Only a node the plan draws asks for the new form:
+            // one standing in for finer nodes stays as it is.
+            const fileIndex = nodeFile[n];
+            if (fileIndex !== -1) {
+                const placement = this.filePlacements[fileIndex];
+                if (placement?.resource && placement.resource !== octree.getFileResource(fileIndex)) {
+                    this.addFilePlacement(fileIndex);
+                }
+                if (refined[n] !== stamp && !octree.isFileInForm(fileIndex)) {
+                    this._requestCutNode(n, LOAD_TIER_SWITCH);
                 }
             }
         }
@@ -1050,10 +1160,9 @@ class GSplatOctreeInstance {
         const previous = /** @type {Int32Array} */ (this._drawn);
         for (let i = 0; i < this._drawnCount; i++) {
             const n = previous[i];
-            const info = nodeInfos[n];
-            if (drawStamp[n] !== stamp && info.currentLod >= 0) {
-                this.decrementFileRef(nodes[n].lods[info.currentLod].fileIndex, n);
-                info.currentLod = -1;
+            if (drawStamp[n] !== stamp && nodeLod[n] >= 0) {
+                this.decrementFileRef(nodeFile[n], n);
+                nodeLod[n] = -1;
             }
         }
 
@@ -1098,14 +1207,9 @@ class GSplatOctreeInstance {
      * @private
      */
     _retainRegion(n) {
-        const { nodes, nodeLevel, childStart, childCount } = this.octree;
+        const { childStart, childCount } = this.octree;
         if (this._isTreeNodeLoaded(n)) {
-            const fileIndex = nodes[n].lods[nodeLevel[n]].fileIndex;
-            const retainStamp = /** @type {Uint32Array} */ (this._retainStamp);
-            if (fileIndex !== -1 && retainStamp[fileIndex] !== this.treeStamp) {
-                retainStamp[fileIndex] = this.treeStamp;
-                /** @type {Int32Array} */ (this._retainedNext)[this._retainedNextCount++] = fileIndex;
-            }
+            this._retainNode(n);
         }
         if (this.treeRefined[n] === this.treeStamp) {
             const vis = this.nodeVisibility;
@@ -1113,6 +1217,21 @@ class GSplatOctreeInstance {
                 if (vis && !vis[c]) continue;
                 this._retainRegion(c);
             }
+        }
+    }
+
+    /**
+     * Retains the file of a loaded node for the current cut.
+     *
+     * @param {number} n - A loaded node.
+     * @private
+     */
+    _retainNode(n) {
+        const fileIndex = this.octree.nodeFile[n];
+        const retainStamp = /** @type {Uint32Array} */ (this._retainStamp);
+        if (fileIndex !== -1 && retainStamp[fileIndex] !== this.treeStamp) {
+            retainStamp[fileIndex] = this.treeStamp;
+            /** @type {Int32Array} */ (this._retainedNext)[this._retainedNextCount++] = fileIndex;
         }
     }
 
@@ -1138,23 +1257,26 @@ class GSplatOctreeInstance {
      * Requests a file for this LOD update, unless it is already loaded. A file requested more than
      * once keeps its highest priority.
      *
-     * The priority is ranked by tier first. Within a tier, coarser LOD levels load first, so the
-     * whole view refines one level at a time instead of the nearest nodes refining all the way
-     * before farther ones get their first step. Within a level, nearer loads first.
+     * The priority is ranked by a plan's load band first, then by tier. Within a tier, coarser LOD
+     * levels load first, so the whole view refines one level at a time instead of the nearest nodes
+     * refining all the way before farther ones get their first step. Within a level, nearer loads
+     * first.
      *
      * @param {number} fileIndex - The file index.
      * @param {number} tier - The load tier, one of the LOAD_TIER_* values.
      * @param {number} distanceRank - The requesting node's distance mapped monotonically into
      * [0, 1), higher is nearer.
-     * @returns {boolean} True if the file is already loaded.
+     * @param {number} [band] - The load band a plan gives the requesting node.
+     * @returns {boolean} True if the file is already loaded, in the form it loads in.
      */
-    requestFile(fileIndex, tier, distanceRank) {
-        if (this.octree.pollFileResource(fileIndex)) {
+    requestFile(fileIndex, tier, distanceRank, band = 0) {
+        const octree = this.octree;
+        octree.pollFileResource(fileIndex);
+        if (octree.isFileInForm(fileIndex)) {
             return true;
         }
 
-        const octree = this.octree;
-        const priority = tier + (octree.files[fileIndex].lodLevel + distanceRank) / octree.lodLevels;
+        const priority = band * GSPLAT_LOAD_BAND + tier + (octree.files[fileIndex].lodLevel + distanceRank) / octree.lodLevels;
 
         const current = this._fileRequests.get(fileIndex);
         if (current === undefined || priority > current) {
@@ -1229,7 +1351,7 @@ class GSplatOctreeInstance {
      * Also requests every file this instance waits for, with a load priority. The priority is
      * ranked by tier first - a region that shows nothing yet, then a node waiting for the nodes it
      * switches to - and within a tier by LOD level, coarsest first, and then by the node's
-     * {@link NodeInfo#worldDistanceSq}. So the view fills with coarse data first and then refines one
+     * {@link GSplatOctreeInstance#nodeDistSq}. So the view fills with coarse data first and then refines one
      * level at a time across the whole view, each level nearest the camera first. A file shared by
      * several nodes takes the highest priority of them. The requests are submitted to the octree,
      * which combines them with those of its other instances and issues them in
@@ -1246,9 +1368,12 @@ class GSplatOctreeInstance {
         this._applyTreeCut(params.lodUnderfillLimit ?? 0);
 
         // Every placement still waiting for its file must stay requested, or flushRequests would
-        // withdraw it. The cut covers these with their own priorities, this is only a floor.
+        // withdraw it. The cut covers these with their own priorities, this is only a floor: it
+        // never raises a file out of the band a plan gave it.
         for (const fileIndex of this.pending) {
-            this.requestFile(fileIndex, LOAD_TIER_PREFETCH, 0);
+            if (!this._fileRequests.has(fileIndex)) {
+                this.requestFile(fileIndex, LOAD_TIER_PREFETCH, 0);
+            }
         }
 
         this.octree.submitRequests(this, this._fileRequests);
@@ -1289,12 +1414,10 @@ class GSplatOctreeInstance {
         }
 
         // Add interval for this node to the placement
-        const nodes = this.octree.nodes;
-        const node = nodes[nodeIndex];
-        const lod = node.lods[lodIndex];
+        const offset = this.octree.nodeOffset[nodeIndex];
 
         // Create interval as Vec2(start, end)
-        const interval = new Vec2(lod.offset, lod.offset + lod.count - 1);
+        const interval = new Vec2(offset, offset + this.octree.nodeSplats[nodeIndex] - 1);
         placement.intervals.set(nodeIndex, interval);
 
         this.dirtyModifiedPlacements = true;
@@ -1344,35 +1467,43 @@ class GSplatOctreeInstance {
     }
 
     /**
-     * Updates existing placement with loaded resource and adds to manager.
+     * Gives a file's placement the file's loaded resource, the one a new form replaced the
+     * previous with as well, and adds it to the manager.
      *
      * @param {number} fileIndex - The file index.
-     * @returns {boolean} True if placement was updated and added to manager, false otherwise.
+     * @returns {boolean} True if the placement has a resource to render from.
      */
     addFilePlacement(fileIndex) {
-        const res = this.octree.getFileResource(fileIndex);
-        if (res) {
-            // get the existing placement and update its resource
-            const placement = this.filePlacements[fileIndex];
-            if (placement) {
-                placement.resource = res;
-
-                // Only signal a placement set change when the first child is added,
-                // since that creates a new bounds group and may shift boundsBaseIndex
-                // for other groups. Subsequent children join the existing group and
-                // don't affect bounds structure.
-                if (this.activePlacements.size === 0) {
-                    this.dirtyPlacementSetChanged = true;
-                }
-
-                this.activePlacements.add(placement);
-                this.dirtyModifiedPlacements = true;
-                // clear pending removal if we are reusing the file
-                this.removedCandidates.delete(fileIndex);
-                return true;
-            }
+        const octree = this.octree;
+        const res = octree.getFileResource(fileIndex);
+        const placement = this.filePlacements[fileIndex];
+        if (!res || !placement) {
+            return false;
         }
-        return false;
+
+        if (placement.resource !== res) {
+            // a file that changed form has the rows of its nodes copied again, from its new resource
+            if (placement.resource) {
+                for (const nodeIndex of placement.intervals.keys()) {
+                    this.nodeAllocId[nodeIndex] = GsplatAllocId.get();
+                }
+            }
+            placement.resource = res;
+
+            // Only signal a placement set change when the first child is added,
+            // since that creates a new bounds group and may shift boundsBaseIndex
+            // for other groups. Subsequent children join the existing group and
+            // don't affect bounds structure.
+            if (this.activePlacements.size === 0) {
+                this.dirtyPlacementSetChanged = true;
+            }
+
+            this.activePlacements.add(placement);
+            this.dirtyModifiedPlacements = true;
+            // clear pending removal if we are reusing the file
+            this.removedCandidates.delete(fileIndex);
+        }
+        return true;
     }
 
     /**
@@ -1506,10 +1637,13 @@ class GSplatOctreeInstance {
         Debug.call(() => {
             if (scene.gsplat.debug === GSPLAT_DEBUG_NODE_AABBS) {
                 const modelMat = this.placement.node.getWorldTransform();
-                const { nodes, nodeLevel } = this.octree;
+                const { nodeFile, nodeLevel, nodeBoundsMinMax: bf } = this.octree;
                 const lodColors = getLodDebugColors();
                 const drawBox = (n, color) => {
-                    _tempDebugAabb.setFromTransformedAabb(nodes[n].bounds, modelMat);
+                    _tempDebugMin.set(bf[n * 6], bf[n * 6 + 1], bf[n * 6 + 2]);
+                    _tempDebugMax.set(bf[n * 6 + 3], bf[n * 6 + 4], bf[n * 6 + 5]);
+                    _tempDebugNodeAabb.setMinMax(_tempDebugMin, _tempDebugMax);
+                    _tempDebugAabb.setFromTransformedAabb(_tempDebugNodeAabb, modelMat);
                     scene.immediate.drawWireAlignedBox(_tempDebugAabb.getMin(), _tempDebugAabb.getMax(), color, true, scene.defaultDrawLayer);
                 };
 
@@ -1517,7 +1651,7 @@ class GSplatOctreeInstance {
                 for (let i = 0; i < this._drawnCount; i++) {
                     const n = drawn[i];
                     const level = nodeLevel[n];
-                    if (nodes[n].lods[level].fileIndex !== -1) {
+                    if (nodeFile[n] !== -1) {
                         drawBox(n, lodColors[lodDebugColorIndex(level)]);
                     }
                 }
@@ -1551,7 +1685,7 @@ class GSplatOctreeInstance {
             // poll loader and store resource in octree if ready
             for (const fileIndex of this.prefetchPending) {
                 this.octree.ensureFileResource(fileIndex);
-                if (this.octree.getFileResource(fileIndex)) {
+                if (this.octree.isFileInForm(fileIndex)) {
                     _tempCompletedUrls.push(fileIndex);
                 }
             }
@@ -1569,4 +1703,4 @@ class GSplatOctreeInstance {
     }
 }
 
-export { GSplatOctreeInstance, NodeInfo };
+export { GSplatOctreeInstance };

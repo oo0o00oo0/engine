@@ -632,9 +632,7 @@ class GSplatWorld {
                         return;
                     }
                     p.ensureInstanceStreams(this._device);
-                    const octreeNodes = p.intervals.size > 0 ? inst.octree.nodes : null;
-                    const nodeInfos = octreeNodes ? inst.nodeInfos : null;
-                    const splatInfo = new GSplatInfo(this._device, p.resource, p, octreeNodes, nodeInfos);
+                    const splatInfo = new GSplatInfo(this._device, p.resource, p, p.intervals.size > 0 ? inst : null);
                     splats.push(splatInfo);
                 }
             });
@@ -760,7 +758,7 @@ class GSplatWorld {
         this.markSorted(version, count, camera, updateBounds, result);
         if (this._worldStates.get(version)) {
             // update order texture
-            this._workBuffer.setOrderData(orderData);
+            this._workBuffer.setOrderData(orderData, count);
         }
         return result;
     }
@@ -982,33 +980,37 @@ class GSplatWorld {
                 uploadedBlocks += splat.intervalAllocIds.length;
 
                 // Reset all node accumulators for this splat
-                if (splat.nodeInfos) {
+                if (splat.octreeInstance) {
                     for (const ni of splat.intervalNodeIndices) {
-                        splat.nodeInfos[ni].colorAccumulatedTranslation = 0;
+                        splat.octreeInstance.nodeColorTranslation[ni] = 0;
                     }
                 } else {
                     splat.colorAccumulatedTranslation = 0;
                 }
 
-                // Splat moved, need to re-sort
-                movedAny = true;
+                // Only a changed matrix moves splats: a re-copy for a parameter, modifier or
+                // one-shot request leaves every centre where the sorter has it, so the order stands
+                if (splat.movedLastUpdate) {
+                    movedAny = true;
+                }
 
             } else if (hasCameraMovement && splat.hasSphericalHarmonics) {
 
                 _splatsWithSH.push(splat);
 
-                if (splat.nodeInfos) {
+                if (splat.octreeInstance) {
                     // Per-node accumulation for octree splats, compared squared against the node's
                     // squared distance
                     const nodeIndices = splat.intervalNodeIndices;
                     const ratioSq = ratio * ratio;
+                    const { nodeColorTranslation, nodeDistSq } = splat.octreeInstance;
                     for (let j = 0; j < nodeIndices.length; j++) {
-                        const nodeInfo = splat.nodeInfos[nodeIndices[j]];
-                        const accumulated = nodeInfo.colorAccumulatedTranslation + translationDelta;
-                        nodeInfo.colorAccumulatedTranslation = accumulated;
-                        if (refreshAll || accumulated * accumulated >= ratioSq * Math.max(1, nodeInfo.worldDistanceSq)) {
+                        const ni = nodeIndices[j];
+                        const accumulated = nodeColorTranslation[ni] + translationDelta;
+                        nodeColorTranslation[ni] = accumulated;
+                        if (refreshAll || accumulated * accumulated >= ratioSq * Math.max(1, nodeDistSq[ni])) {
                             _changedColorAllocIds.add(splat.intervalAllocIds[j]);
-                            nodeInfo.colorAccumulatedTranslation = 0;
+                            nodeColorTranslation[ni] = 0;
                             uploadedBlocks++;
                         }
                     }

@@ -1,6 +1,7 @@
 import { Debug } from '../../../core/debug.js';
 import { Asset } from '../../asset/asset.js';
 import { GSplatAssetLoaderBase } from '../../../scene/gsplat-unified/gsplat-asset-loader-base.js';
+import { GSPLAT_LOAD_BAND } from '../../../scene/gsplat-unified/constants.js';
 
 /**
  * @import { AssetRegistry } from '../../asset/asset-registry.js'
@@ -46,12 +47,36 @@ class GSplatAssetLoader extends GSplatAssetLoaderBase {
     maxRetries = 2;
 
     /**
+     * When true, a load does not start while a load of a higher band is still in progress (a
+     * band is a load priority divided by GSPLAT_LOAD_BAND, rounded down): the bands load strictly
+     * one after another, at the cost of download slots left idle while a band finishes.
+     */
+    bandsInOrder = false;
+
+    /**
+     * Called with the URL of each file before its first load. What it returns is the data and
+     * the options the file's asset loads with: its SOG meta as the data, so none is fetched, or a
+     * `mapUrl` option naming where each texture is. Null loads every file from its URL alone.
+     *
+     * @type {((url: string) => { data?: object, options?: object }|undefined)|null}
+     */
+    describe = null;
+
+    /**
      * Set of URLs currently being loaded.
      *
      * @type {Set<string>}
      * @private
      */
     _currentlyLoading = new Set();
+
+    /**
+     * The load band of each URL currently being loaded.
+     *
+     * @type {Map<string, number>}
+     * @private
+     */
+    _loadingBand = new Map();
 
     /**
      * URLs waiting to be loaded, mapped to their load priority. The highest priority starts first,
@@ -120,6 +145,7 @@ class GSplatAssetLoader extends GSplatAssetLoaderBase {
         this._urlToAsset.clear();
         this._loadQueue.clear();
         this._currentlyLoading.clear();
+        this._loadingBand.clear();
         this._retryCount.clear();
         this._failed.clear();
     }
@@ -172,13 +198,31 @@ class GSplatAssetLoader extends GSplatAssetLoaderBase {
             return;
         }
 
-        // If under concurrent limit, start loading immediately
-        if (this._currentlyLoading.size < this.maxConcurrentLoads) {
+        // Start loading immediately when a slot is free, otherwise wait in the queue
+        if (this._currentlyLoading.size < this.maxConcurrentLoads && this._bandMayStart(priority ?? 0)) {
+            this._loadingBand.set(url, Math.floor((priority ?? 0) / GSPLAT_LOAD_BAND));
             this._startLoading(url);
         } else {
-            // Otherwise, add to queue
             this._loadQueue.set(url, priority ?? 0);
         }
+    }
+
+    /**
+     * Whether a load of the given priority may start now, see
+     * {@link GSplatAssetLoader#bandsInOrder}.
+     *
+     * @param {number} priority - The load priority.
+     * @returns {boolean} True if no load of a higher band is in progress.
+     * @private
+     */
+    _bandMayStart(priority) {
+        if (this.bandsInOrder) {
+            const band = Math.floor(priority / GSPLAT_LOAD_BAND);
+            for (const loading of this._loadingBand.values()) {
+                if (loading > band) return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -206,8 +250,15 @@ class GSplatAssetLoader extends GSplatAssetLoaderBase {
         let asset = this._urlToAsset.get(url);
 
         if (!asset) {
-            // Create a new gsplat asset
-            asset = new Asset(url, 'gsplat', { url });
+            // Create a new gsplat asset. A URL that ends in a form (see GSplatOctree#fileForm)
+            // is the file at the URL before it, loaded in that form. The asset's own URL names
+            // the form in its query: the resource loader hands every asset of one URL the same
+            // resource, and a query keeps the forms apart without hiding the file's extension.
+            const [file, form] = url.split('#form=');
+            const described = this.describe?.(file);
+            asset = form ?
+                new Asset(url, 'gsplat', { url: `${file}${file.includes('?') ? '&' : '?'}form=${form}` }, described?.data, { ...described?.options, form: +form }) :
+                new Asset(url, 'gsplat', { url }, described?.data, described?.options);
 
             // Assert that registry doesn't already have an asset for this URL
             // If it does, there's a code ownership issue - GSplatAssetLoader should be the only
@@ -253,6 +304,7 @@ class GSplatAssetLoader extends GSplatAssetLoaderBase {
 
         // Remove from currently loading
         this._currentlyLoading.delete(url);
+        this._loadingBand.delete(url);
 
         // Clear retry count
         this._retryCount.delete(url);
@@ -302,6 +354,7 @@ class GSplatAssetLoader extends GSplatAssetLoaderBase {
 
             // Remove from currently loading
             this._currentlyLoading.delete(url);
+            this._loadingBand.delete(url);
 
             // Clear retry count
             this._retryCount.delete(url);
@@ -338,7 +391,11 @@ class GSplatAssetLoader extends GSplatAssetLoaderBase {
                 }
             }
 
+            // the highest band waiting holds back the rest while a higher one is in progress
+            if (!this._bandMayStart(best)) break;
+
             this._loadQueue.delete(url);
+            this._loadingBand.set(url, Math.floor(best / GSPLAT_LOAD_BAND));
             this._startLoading(url);
         }
     }
@@ -352,6 +409,7 @@ class GSplatAssetLoader extends GSplatAssetLoaderBase {
     unload(url) {
         // Remove from loading state
         this._currentlyLoading.delete(url);
+        this._loadingBand.delete(url);
 
         // Remove from queue if present
         this._loadQueue.delete(url);

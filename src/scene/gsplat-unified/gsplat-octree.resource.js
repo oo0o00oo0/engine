@@ -131,10 +131,10 @@ class GSplatOctreeResource {
     get numSplats() {
         if (this._numSplats === null) {
             let total = 0;
-            const nodes = this.octree?.nodes ?? [];
-            for (let i = 0; i < nodes.length; i++) {
-                // LOD 0 is the highest resolution; missing LOD entries have count 0
-                total += nodes[i].lods[0]?.count ?? 0;
+            const octree = this.octree;
+            for (let i = 0; i < (octree?.nodeCount ?? 0); i++) {
+                // LOD 0 is the highest resolution
+                if (octree.nodeLevel[i] === 0) total += octree.nodeSplats[i];
             }
             this._numSplats = total;
         }

@@ -1,9 +1,9 @@
-import { GSplatOctreeNode } from './gsplat-octree-node.js';
 import { buildLodTree } from './gsplat-lod-tree.js';
 import { path } from '../../core/path.js';
 import { Debug } from '../../core/debug.js';
 import { Tracing } from '../../core/tracing.js';
 import { TRACEID_OCTREE_RESOURCES } from '../../core/constants.js';
+import { GSPLAT_FORM_FULL } from './constants.js';
 // Temporary array reused to avoid allocations during cooldown ticking
 const _toDelete = [];
 
@@ -14,7 +14,6 @@ const _requestPriority = new Map();
 
 /**
  * @import { GSplatResource } from '../gsplat/gsplat-resource.js'
- * @import { GSplatOctreeNodeLod } from './gsplat-octree-node.js'
  * @import { GSplatAssetLoaderBase } from './gsplat-asset-loader-base.js'
  */
 
@@ -29,14 +28,31 @@ const _requestPriority = new Map();
  */
 class GSplatOctree {
     /**
-     * @type {GSplatOctreeNode[]}
+     * The number of nodes.
+     *
+     * @type {number}
      */
-    nodes;
+    nodeCount;
+
+    /**
+     * Per node, the file holding its level's splats, -1 for none.
+     *
+     * @type {Int32Array}
+     */
+    nodeFile;
+
+    /**
+     * Per node, the offset of its level's splats in that file; their count is
+     * {@link GSplatOctree#nodeSplats}.
+     *
+     * @type {Uint32Array}
+     */
+    nodeOffset;
 
     /**
      * Packed per-node axis-aligned bounds in octree local space for CPU hot paths (e.g. LOD).
-     * Length is {@link GSplatOctree.nodes}.length * 6. For node index `i`, base `b = i * 6`:
-     * `[minX, minY, minZ, maxX, maxY, maxZ]` matching {@link GSplatOctreeNode.bounds}.
+     * Length is {@link GSplatOctree#nodeCount} * 6. For node index `i`, base `b = i * 6`:
+     * `[minX, minY, minZ, maxX, maxY, maxZ]`.
      *
      * @type {Float32Array}
      */
@@ -94,12 +110,19 @@ class GSplatOctree {
     loadedBelow;
 
     /**
-     * Per file, the nodes whose data it holds.
+     * The nodes grouped by the file holding their data: the nodes of file `f` are
+     * `_fileNodes[_fileNodeStart[f]]` up to `_fileNodes[_fileNodeStart[f + 1]]`.
      *
-     * @type {number[][]}
+     * @type {Uint32Array}
      * @private
      */
     _fileNodes;
+
+    /**
+     * @type {Uint32Array}
+     * @private
+     */
+    _fileNodeStart;
 
     /**
      * @type {{ url: string, lodLevel: number }[]}
@@ -124,6 +147,22 @@ class GSplatOctree {
      * @type {Map<number, GSplatResource>}
      */
     fileResources = new Map();
+
+    /**
+     * The form each file loads in, one of GSPLAT_FORM_*: full until
+     * {@link GSplatOctree#setFileForm} says otherwise.
+     *
+     * @type {Uint8Array}
+     */
+    fileForm;
+
+    /**
+     * The form of each file's loaded resource, 0 while it has none. A file whose form changed
+     * keeps the resource it has until the new form has loaded.
+     *
+     * @type {Uint8Array}
+     */
+    fileLoadedForm;
 
     /**
      * Reference counts for each file by file index. Index is fileIndex, value is reference count.
@@ -234,6 +273,8 @@ class GSplatOctree {
 
         // initialize per-file ref counts
         this.fileRefCounts = new Int32Array(this.files.length);
+        this.fileForm = new Uint8Array(this.files.length).fill(GSPLAT_FORM_FULL);
+        this.fileLoadedForm = new Uint8Array(this.files.length);
 
         // parse optional environment field and resolve path
         if (data.environment) {
@@ -247,56 +288,39 @@ class GSplatOctree {
         const nodesData = [];
         this._extractHierarchy((data.hierarchical ? data : buildLodTree(data)).tree, nodesData);
 
-        // Create nodes from the extracted node data
-        this.nodes = nodesData.map((nodeData) => {
-            /** @type {GSplatOctreeNodeLod[]} */
-            const lods = [];
-
-            // Ensure we have exactly lodLevels entries
-            for (let i = 0; i < this.lodLevels; i++) {
-                const lodData = nodeData.lods[i.toString()];
-                if (lodData) {
-                    lods.push({
-                        file: this.files[lodData.file].url || '',
-                        // A level listed with no splats has nothing to load: give it no file, the
-                        // same as a level the manifest omits, so nothing downstream places or
-                        // fetches it.
-                        fileIndex: (lodData.count || 0) > 0 ? lodData.file : -1,
-                        offset: lodData.offset || 0,
-                        count: lodData.count || 0
-                    });
-
-                    // record LOD level for the file index
-                    this.files[lodData.file].lodLevel = i;
-                } else {
-                    // Missing LOD entry - fill with defaults
-                    lods.push({
-                        file: '',
-                        fileIndex: -1,
-                        offset: 0,
-                        count: 0
-                    });
-                }
-            }
-
-            return new GSplatOctreeNode(lods, nodeData.bound);
-        });
-
-        // precompute node bounds for CPU hot paths
-        const nodeCount = this.nodes.length;
+        // Each node holds one level, kept in flat arrays: its file, offset and count, and its bounds.
+        // The other levels a manifest lists for a node only name the level of their file.
+        const nodeCount = nodesData.length;
+        const nodeFile = new Int32Array(nodeCount);
+        const nodeOffset = new Uint32Array(nodeCount);
+        const nodeCountArr = new Float64Array(nodeCount);
         const boundsFlat = new Float32Array(nodeCount * 6);
         for (let i = 0; i < nodeCount; i++) {
-            const bounds = this.nodes[i].bounds;
-            const mn = bounds.getMin();
-            const mx = bounds.getMax();
+            const nodeData = nodesData[i];
+            for (const key in nodeData.lods) {
+                const lodData = nodeData.lods[key];
+                this.files[lodData.file].lodLevel = Number(key);
+            }
+            // A level listed with no splats has nothing to load: give it no file, the same as a
+            // level the manifest omits, so nothing downstream places or fetches it.
+            const lodData = nodeData.lods[this.nodeLevel[i]];
+            const count = lodData?.count || 0;
+            nodeFile[i] = lodData && count > 0 ? lodData.file : -1;
+            nodeOffset[i] = lodData?.offset || 0;
+            nodeCountArr[i] = count;
+            const { min, max } = nodeData.bound;
             const b = i * 6;
-            boundsFlat[b + 0] = mn.x;
-            boundsFlat[b + 1] = mn.y;
-            boundsFlat[b + 2] = mn.z;
-            boundsFlat[b + 3] = mx.x;
-            boundsFlat[b + 4] = mx.y;
-            boundsFlat[b + 5] = mx.z;
+            boundsFlat[b + 0] = min[0];
+            boundsFlat[b + 1] = min[1];
+            boundsFlat[b + 2] = min[2];
+            boundsFlat[b + 3] = max[0];
+            boundsFlat[b + 4] = max[1];
+            boundsFlat[b + 5] = max[2];
         }
+        this.nodeCount = nodeCount;
+        this.nodeFile = nodeFile;
+        this.nodeOffset = nodeOffset;
+        this.nodeSplats = nodeCountArr;
         this.nodeBoundsMinMax = boundsFlat;
 
         this._initHierarchyCounts();
@@ -308,18 +332,28 @@ class GSplatOctree {
      * @private
      */
     _initHierarchyCounts() {
-        const { nodes, parentIndex, childStart, childCount, nodeLevel } = this;
-        const nodeCount = nodes.length;
-        const own = new Float64Array(nodeCount);
+        const { nodeCount, nodeFile, parentIndex, childStart, childCount } = this;
+        const own = this.nodeSplats;
         const children = new Float64Array(nodeCount);
         const loadedBelow = new Int32Array(nodeCount);
-        const fileNodes = this.files.map(() => []);
 
+        // group the nodes by file: count the nodes of each file, then place them
+        const fileNodeStart = new Uint32Array(this.files.length + 1);
+        let withFile = 0;
         for (let n = 0; n < nodeCount; n++) {
-            const lod = nodes[n].lods[nodeLevel[n]];
-            own[n] = lod.count;
-            if (lod.fileIndex >= 0) {
-                fileNodes[lod.fileIndex].push(n);
+            if (nodeFile[n] >= 0) {
+                fileNodeStart[nodeFile[n] + 1]++;
+                withFile++;
+            }
+        }
+        for (let f = 0; f < this.files.length; f++) {
+            fileNodeStart[f + 1] += fileNodeStart[f];
+        }
+        const fileNodes = new Uint32Array(withFile);
+        const next = fileNodeStart.slice(0, this.files.length);
+        for (let n = 0; n < nodeCount; n++) {
+            if (nodeFile[n] >= 0) {
+                fileNodes[next[nodeFile[n]]++] = n;
             }
         }
 
@@ -330,7 +364,7 @@ class GSplatOctree {
             }
 
             // a node with no data needs nothing loaded to render
-            if (nodes[n].lods[nodeLevel[n]].fileIndex < 0) {
+            if (nodeFile[n] < 0) {
                 loadedBelow[n]++;
             }
             const parent = parentIndex[n];
@@ -339,10 +373,10 @@ class GSplatOctree {
             }
         }
 
-        this.nodeSplats = own;
         this.childrenSplats = children;
         this.loadedBelow = loadedBelow;
         this._fileNodes = fileNodes;
+        this._fileNodeStart = fileNodeStart;
     }
 
     /**
@@ -353,13 +387,9 @@ class GSplatOctree {
      * @private
      */
     _updateLoadedBelow(fileIndex, delta) {
-        const fileNodes = this._fileNodes;
-        if (!fileNodes) return;
-
-        const { parentIndex, loadedBelow } = this;
-        const list = fileNodes[fileIndex];
-        for (let i = 0; i < list.length; i++) {
-            for (let n = list[i]; n >= 0; n = parentIndex[n]) {
+        const { parentIndex, loadedBelow, _fileNodes: fileNodes, _fileNodeStart: start } = this;
+        for (let i = start[fileIndex], end = start[fileIndex + 1]; i < end; i++) {
+            for (let n = fileNodes[i]; n >= 0; n = parentIndex[n]) {
                 loadedBelow[n] += delta;
             }
         }
@@ -376,6 +406,7 @@ class GSplatOctree {
 
         // Clear internal state
         this.fileResources.clear();
+        this.fileLoadedForm.fill(0);
         this.cooldowns.clear();
         this._requesters.clear();
         this._changedRequests.clear();
@@ -456,6 +487,48 @@ class GSplatOctree {
     }
 
     /**
+     * The name the asset loader knows a file by in a form: its URL, followed by the form unless
+     * that is the full one.
+     *
+     * @param {number} fileIndex - Index of the file in `files` array.
+     * @param {number} [form] - The form, the one the file loads in by default.
+     * @returns {string} The name.
+     * @private
+     */
+    _fileKey(fileIndex, form = this.fileForm[fileIndex]) {
+        const url = this.files[fileIndex].url;
+        return form === GSPLAT_FORM_FULL ? url : `${url}#form=${form}`;
+    }
+
+    /**
+     * Sets the form a file loads in. A loaded file keeps drawing from the resource it has until
+     * something requests the file again and the new form has loaded; a load of the previous form
+     * still on its way is dropped.
+     *
+     * @param {number} fileIndex - Index of the file in `files` array.
+     * @param {number} form - One of GSPLAT_FORM_*.
+     */
+    setFileForm(fileIndex, form) {
+        const previous = this.fileForm[fileIndex];
+        if (previous !== form) {
+            if (previous !== this.fileLoadedForm[fileIndex]) {
+                this.assetLoader?.unload(this._fileKey(fileIndex));
+            }
+            this.fileForm[fileIndex] = form;
+        }
+    }
+
+    /**
+     * Whether a file's loaded resource is in the form the file loads in.
+     *
+     * @param {number} fileIndex - Index of the file in `files` array.
+     * @returns {boolean} True when nothing is left to load for the file.
+     */
+    isFileInForm(fileIndex) {
+        return this.fileLoadedForm[fileIndex] === this.fileForm[fileIndex];
+    }
+
+    /**
      * Increments reference count for a file by index and cancels any pending cooldown.
      *
      * @param {number} fileIndex - Index of the file in `files` array.
@@ -510,14 +583,17 @@ class GSplatOctree {
             return;
         }
 
-        const fullUrl = this.files[fileIndex].url;
-
         // Always call unload - it handles loaded, loading, and queued resources
-        this.assetLoader.unload(fullUrl);
+        this.assetLoader.unload(this._fileKey(fileIndex));
 
         // Clean up loaded resource if present
-        if (this.fileResources.has(fileIndex)) {
+        const loadedForm = this.fileLoadedForm[fileIndex];
+        if (loadedForm) {
+            if (loadedForm !== this.fileForm[fileIndex]) {
+                this.assetLoader.unload(this._fileKey(fileIndex, loadedForm));
+            }
             this.fileResources.delete(fileIndex);
+            this.fileLoadedForm[fileIndex] = 0;
             this._updateLoadedBelow(fileIndex, -1);
 
             // trace updated LOD counts after change
@@ -620,16 +696,19 @@ class GSplatOctree {
     }
 
     /**
-     * Checks whether a file has finished loading, and stores its resource if so.
+     * Checks whether a file has finished loading in the form it loads in, and stores its resource
+     * if so, in place of the one a previous form left.
      *
      * @param {number} fileIndex - The index of the file in the `files` array.
-     * @returns {boolean} True if the file is loaded.
+     * @returns {boolean} True if the file is loaded, in any form.
      */
     pollFileResource(fileIndex) {
         Debug.assert(fileIndex >= 0 && fileIndex < this.files.length);
 
         // resource already loaded
-        if (this.fileResources.has(fileIndex)) {
+        const form = this.fileForm[fileIndex];
+        const loadedForm = this.fileLoadedForm[fileIndex];
+        if (loadedForm === form) {
             return true;
         }
 
@@ -639,11 +718,18 @@ class GSplatOctree {
         }
 
         // Check if the resource is now available from the asset loader
-        const res = this.assetLoader.getResource(this.files[fileIndex].url);
+        const res = this.assetLoader.getResource(this._fileKey(fileIndex));
         if (res) {
             res.antiAlias = this._antiAlias;
             this.fileResources.set(fileIndex, res);
-            this._updateLoadedBelow(fileIndex, 1);
+            this.fileLoadedForm[fileIndex] = form;
+            if (loadedForm) {
+                // the previous form's resource goes once nothing renders from it; the parts
+                // both forms hold stay, shared through the texture cache
+                this.assetLoader.unload(this._fileKey(fileIndex, loadedForm));
+            } else {
+                this._updateLoadedBelow(fileIndex, 1);
+            }
 
             // The octree fully re-creates these resources on device loss, so the CPU-side
             // ImageBitmap sources retained on the textures are not needed for re-upload.
@@ -660,7 +746,7 @@ class GSplatOctree {
             return true;
         }
 
-        return false;
+        return loadedForm > 0;
     }
 
     /**
@@ -673,9 +759,10 @@ class GSplatOctree {
      * @param {number} fileIndex - The index of the file in the `files` array.
      */
     ensureFileResource(fileIndex) {
-        if (!this.pollFileResource(fileIndex) && this.assetLoader) {
+        this.pollFileResource(fileIndex);
+        if (!this.isFileInForm(fileIndex) && this.assetLoader) {
             // Start/continue loading (asset loader handles duplicates internally)
-            this.assetLoader.load(this.files[fileIndex].url);
+            this.assetLoader.load(this._fileKey(fileIndex));
         }
     }
 
@@ -726,7 +813,7 @@ class GSplatOctree {
         this._requesters.delete(requester);
 
         for (const fileIndex of latest.keys()) {
-            if (!this.fileResources.has(fileIndex)) {
+            if (!this.isFileInForm(fileIndex)) {
                 const priority = this._getRequestPriority(fileIndex);
                 if (priority === undefined) {
                     this._changedRequests.delete(fileIndex);
@@ -734,7 +821,7 @@ class GSplatOctree {
                 } else {
                     // still wanted by another instance, which may have given it a lower priority.
                     // This only changes the priority of a queued load.
-                    this.assetLoader?.load(this.files[fileIndex].url, priority);
+                    this.assetLoader?.load(this._fileKey(fileIndex), priority);
                 }
             }
         }
@@ -763,7 +850,7 @@ class GSplatOctree {
         const loader = this.assetLoader;
         if (loader) {
             for (const fileIndex of changed) {
-                if (!this.fileResources.has(fileIndex)) {
+                if (!this.isFileInForm(fileIndex)) {
                     const priority = this._getRequestPriority(fileIndex);
                     if (priority === undefined) {
                         this._withdrawRequest(fileIndex, unloadWithdrawn);
@@ -786,7 +873,7 @@ class GSplatOctree {
                     this.cooldowns.delete(fileIndex);
                 }
 
-                loader.load(this.files[fileIndex].url, _requestPriority.get(fileIndex));
+                loader.load(this._fileKey(fileIndex), _requestPriority.get(fileIndex));
             }
             _requestOrder.length = 0;
             _requestPriority.clear();
@@ -824,7 +911,7 @@ class GSplatOctree {
      */
     _withdrawRequest(fileIndex, unloadNow) {
         const loader = this.assetLoader;
-        if (!loader || loader.dequeue(this.files[fileIndex].url)) {
+        if (!loader || loader.dequeue(this._fileKey(fileIndex))) {
             return;
         }
 
