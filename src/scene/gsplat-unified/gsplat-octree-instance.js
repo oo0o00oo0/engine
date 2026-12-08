@@ -1027,11 +1027,13 @@ class GSplatOctreeInstance {
             const loaded = this._isTreeNodeLoaded(n);
 
             // a plan's floor: a top level node the cut refines stays loaded, so its region has
-            // something to draw whenever the plan moves it to a node that is not loaded yet
+            // something to draw whenever the plan moves it to a node that is not loaded yet. It
+            // loads in its file's form like a drawn node, holding the form it has until then
             if (floor && parentIndex[n] < 0 && refined[n] === stamp) {
                 if (loaded) {
                     this._retainNode(n);
-                } else {
+                }
+                if (!loaded || !octree.isFileInForm(nodeFile[n])) {
                     this._requestCutNode(n, this._isTreeCoverable(n) ? LOAD_TIER_PREFETCH : LOAD_TIER_VISIBLE);
                 }
             }
