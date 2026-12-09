@@ -6,6 +6,7 @@ import { PIXELFORMAT_RGBA32U } from '../../platform/graphics/constants.js';
 import { Texture } from '../../platform/graphics/texture.js';
 import { TextureUtils } from '../../platform/graphics/texture-utils.js';
 import { WORKBUFFER_UPDATE_ALWAYS } from '../constants.js';
+import { GSPLAT_FORM_FULL } from './constants.js';
 
 /**
  * @import { GraphicsDevice } from "../../platform/graphics/graphics-device.js";
@@ -540,7 +541,11 @@ class GSplatInfo {
     }
 
     get hasSphericalHarmonics() {
-        return this.resource.gsplatData?.shBands > 0;
+        const res = this.resource;
+        if (res.renderForm !== undefined && res.renderForm < GSPLAT_FORM_FULL) {
+            return false;
+        }
+        return res.gsplatData?.shBands > 0;
     }
 }
 

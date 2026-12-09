@@ -1,5 +1,10 @@
 import { Debug } from '../../core/debug.js';
 import { PIXELFORMAT_RGBA8, PIXELFORMAT_RGBA32F, SHADERLANGUAGE_WGSL } from '../../platform/graphics/constants.js';
+import {
+    GSPLAT_FORM_FULL,
+    GSPLAT_FORM_NO_SH,
+    GSPLAT_FORM_POINTS_COLOR
+} from '../gsplat-unified/constants.js';
 import { GSplatResourceBase } from './gsplat-resource-base.js';
 import { GSplatFormat } from './gsplat-format.js';
 import { blindAccessors, parseBlindFields } from './gsplat-sog-blind.js';
@@ -25,6 +30,16 @@ class GSplatSogResource extends GSplatResourceBase {
      * @private
      */
     _blindDefines;
+
+    /**
+     * Active render form cap (`GSPLAT_FORM_POINTS`..`GSPLAT_FORM_FULL`). Allows a unit whose
+     * fuller component textures are already resident to render in a lighter form (e.g. points
+     * or no-SH) without re-fetching or dropping GPU textures.
+     *
+     * @type {number}
+     * @private
+     */
+    _renderForm = GSPLAT_FORM_FULL;
 
     /**
      * @param {GraphicsDevice} device - The graphics device.
@@ -203,16 +218,42 @@ class GSplatSogResource extends GSplatResourceBase {
         }
     }
 
+    /**
+     * Gets or sets the active render form cap (`GSPLAT_FORM_POINTS`..`GSPLAT_FORM_FULL`).
+     *
+     * @type {number}
+     * @ignore
+     */
+    set renderForm(value) {
+        if (this._renderForm === value) return;
+        this._renderForm = value;
+        if (value < GSPLAT_FORM_NO_SH) {
+            const { meta } = /** @type {GSplatSogData} */ (this.gsplatData);
+            if (!this.parameters.has('sog_point_size')) {
+                this.parameters.set('sog_point_size', meta.pointSize ?? 0.01);
+            }
+            if (!this.parameters.has('sog_point_color')) {
+                this.parameters.set('sog_point_color', meta.pointColor ?? [0.7, 0.7, 0.7]);
+            }
+        }
+    }
+
+    get renderForm() {
+        return this._renderForm;
+    }
+
     configureMaterialDefines(defines) {
         const gsplatData = /** @type {GSplatSogData} */ (this.gsplatData);
-        defines.set('SH_BANDS', gsplatData.shBands);
         const { meta } = gsplatData;
+        const form = this._renderForm;
+        defines.set('SH_BANDS', form >= GSPLAT_FORM_FULL ? gsplatData.shBands : 0);
         // the format version (v1 files have none): 2 and up dequantize through codebooks, 3 adds the
         // exp-map rotations, squared opacity and 24-bit SH labels
         defines.set('SOG_VERSION', meta.version ?? 1);
-        const hasGeometry = !!(gsplatData.scales && (meta.version === 3 || gsplatData.quats));
+        const hasGeometry = form >= GSPLAT_FORM_NO_SH && !!(gsplatData.scales && (meta.version === 3 || gsplatData.quats));
+        const hasColour = form >= GSPLAT_FORM_POINTS_COLOR && !!gsplatData.sh0;
         if (!hasGeometry) defines.set('SOG_POINTS', '');
-        if (!gsplatData.sh0) defines.set('SOG_NO_COLOR', '');
+        if (!hasColour) defines.set('SOG_NO_COLOR', '');
         for (const define of this._blindDefines) {
             defines.set(define, '');
         }

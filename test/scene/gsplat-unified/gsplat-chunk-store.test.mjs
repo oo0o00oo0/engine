@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 
 import { expect } from 'chai';
 
-import { readChunkStore } from '../../../src/framework/parsers/gsplat-chunk-store.js';
+import { GSplatChunkStoreParser, readChunkStore } from '../../../src/framework/parsers/gsplat-chunk-store.js';
 import { PIXELFORMAT_RGBA8 } from '../../../src/platform/graphics/constants.js';
 import { NullGraphicsDevice } from '../../../src/platform/graphics/null/null-graphics-device.js';
 import { Texture } from '../../../src/platform/graphics/texture.js';
@@ -666,6 +666,135 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
             expect(built.resource.parameters.has('sog_point_size')).to.equal(true);
 
             built.resource.destroy();
+        });
+
+        it('descends and re-ascends renderForm on resident FULL units without re-fetching or dropping textures', function () {
+            const { parsed, resource, octree } = makeTwoGroupStore();
+            const pool = new GSplatTexturePool();
+            const paletteTex = pool.retain(makeRgbaTex(device, 960, 4, 'palette_desc'));
+
+            const node = new GraphNode('store');
+            const parentPlacement = new GSplatPlacement(resource, node, 0);
+            const inst = new GSplatOctreeInstance(device, octree, parentPlacement);
+
+            const u2 = makeUnitRes(parsed, pool, 2, GSPLAT_FORM_FULL, paletteTex);
+            octree.registerUnitResource(2, u2.resource, GSPLAT_FORM_FULL);
+
+            // Initial plan: g0 at L0 FULL.
+            inst.setChunkPlan({
+                targetLevel: Int8Array.of(0, -1),
+                floorLevel: Int8Array.of(2, -1),
+                form: Uint8Array.of(GSPLAT_FORM_FULL, GSPLAT_FORM_NONE)
+            });
+            inst.update();
+            inst.applyLodChanges({});
+            expect(inst.consumeModifiedPlacements()).to.equal(true);
+            expect(inst.consumePlacementSetChanged()).to.equal(true);
+
+            const nodeG0L0 = (3 - 1 - 0) * 2 + 0;
+            const definesOf = (res) => {
+                const d = new Map();
+                res.configureMaterialDefines(d);
+                return d;
+            };
+            const placement = inst.filePlacements[2];
+            const infoFull = new GSplatInfo(device, u2.resource, placement, inst);
+            expect(u2.resource.renderForm).to.equal(GSPLAT_FORM_FULL);
+            expect(infoFull.hasSphericalHarmonics).to.equal(true);
+            expect(definesOf(u2.resource).get('SH_BANDS')).to.equal(3);
+            expect(definesOf(u2.resource).has('SOG_POINTS')).to.equal(false);
+            expect(definesOf(u2.resource).has('SOG_NO_COLOR')).to.equal(false);
+            infoFull.destroy();
+
+            // Descend to NO_SH: zero fetches, SH disabled, geometry intact, incremental allocId bump.
+            const allocFull = inst.nodeAllocId[nodeG0L0];
+            inst.setChunkPlan({
+                targetLevel: Int8Array.of(0, -1),
+                floorLevel: Int8Array.of(2, -1),
+                form: Uint8Array.of(GSPLAT_FORM_NO_SH, GSPLAT_FORM_NONE)
+            });
+            inst.update();
+            inst.applyLodChanges({});
+            expect(inst.nodeAllocId[nodeG0L0]).to.not.equal(allocFull);
+            expect(inst.consumeModifiedPlacements()).to.equal(true);
+            expect(inst.consumePlacementSetChanged()).to.equal(false);
+            expect(u2.resource.renderForm).to.equal(GSPLAT_FORM_NO_SH);
+            expect(definesOf(u2.resource).get('SH_BANDS')).to.equal(0);
+            expect(definesOf(u2.resource).has('SOG_POINTS')).to.equal(false);
+            expect(definesOf(u2.resource).has('SOG_NO_COLOR')).to.equal(false);
+            const infoNoSh = new GSplatInfo(device, u2.resource, placement, inst);
+            expect(infoNoSh.hasSphericalHarmonics).to.equal(false);
+            infoNoSh.destroy();
+
+            // Descend to POINTS_COLOR: SOG_POINTS active, sh0 colour preserved, point uniforms populated.
+            const allocNoSh = inst.nodeAllocId[nodeG0L0];
+            inst.setChunkPlan({
+                targetLevel: Int8Array.of(0, -1),
+                floorLevel: Int8Array.of(2, -1),
+                form: Uint8Array.of(GSPLAT_FORM_POINTS_COLOR, GSPLAT_FORM_NONE)
+            });
+            inst.update();
+            inst.applyLodChanges({});
+            expect(inst.nodeAllocId[nodeG0L0]).to.not.equal(allocNoSh);
+            expect(u2.resource.renderForm).to.equal(GSPLAT_FORM_POINTS_COLOR);
+            expect(u2.resource.parameters.has('sog_point_size')).to.equal(true);
+            expect(u2.resource.parameters.has('sog_point_color')).to.equal(true);
+            expect(definesOf(u2.resource).has('SOG_POINTS')).to.equal(true);
+            expect(definesOf(u2.resource).has('SOG_NO_COLOR')).to.equal(false);
+            expect(definesOf(u2.resource).get('SH_BANDS')).to.equal(0);
+
+            // Descend to POINTS: both SOG_POINTS and SOG_NO_COLOR active.
+            inst.setChunkPlan({
+                targetLevel: Int8Array.of(0, -1),
+                floorLevel: Int8Array.of(2, -1),
+                form: Uint8Array.of(GSPLAT_FORM_POINTS, GSPLAT_FORM_NONE)
+            });
+            inst.update();
+            inst.applyLodChanges({});
+            expect(u2.resource.renderForm).to.equal(GSPLAT_FORM_POINTS);
+            expect(definesOf(u2.resource).has('SOG_POINTS')).to.equal(true);
+            expect(definesOf(u2.resource).has('SOG_NO_COLOR')).to.equal(true);
+
+            // Ascend back to FULL: textures still resident, instant toggle back with zero fetches!
+            const allocPoints = inst.nodeAllocId[nodeG0L0];
+            inst.setChunkPlan({
+                targetLevel: Int8Array.of(0, -1),
+                floorLevel: Int8Array.of(2, -1),
+                form: Uint8Array.of(GSPLAT_FORM_FULL, GSPLAT_FORM_NONE)
+            });
+            inst.update();
+            inst.applyLodChanges({});
+            expect(inst.nodeAllocId[nodeG0L0]).to.not.equal(allocPoints);
+            expect(inst.prefetchPending.has(2)).to.equal(false);
+            expect(u2.resource.renderForm).to.equal(GSPLAT_FORM_FULL);
+            expect(definesOf(u2.resource).get('SH_BANDS')).to.equal(3);
+            expect(definesOf(u2.resource).has('SOG_POINTS')).to.equal(false);
+            expect(definesOf(u2.resource).has('SOG_NO_COLOR')).to.equal(false);
+            expect(pool.getRefCount(paletteTex)).to.equal(2); // retained throughout
+
+            inst.destroy();
+            resource.destroy();
+            pool.destroy();
+        });
+
+        it('matches both store.json and index.bin in GSplatChunkStoreParser and preserves unitLevel on aliased units', function () {
+            const parser = new GSplatChunkStoreParser({});
+            expect(parser.canParse({ basename: 'store.json' })).to.equal(true);
+            expect(parser.canParse({ basename: 'index.bin' })).to.equal(true);
+            expect(parser.canParse({ basename: 'lod-meta.json' })).to.equal(false);
+            expect(parser.canParse({ basename: 'meta.json' })).to.equal(false);
+
+            // Unit 0 lives at level 1 but is aliased by level 0 of group 0.
+            const { indexBuf, tablesBuf } = buildSyntheticStore({
+                version: 2,
+                components: 7,
+                groupsSpec: [{ id: 1, chunk: 1, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 10], [0, 0, 10]] }],
+                unitsSpec: [{ level: 1, rows: 10 }]
+            });
+            const parsed = readChunkStore(indexBuf, tablesBuf);
+            const octree = new GSplatOctree('/store/store.json', parsed.data);
+            expect(octree.files[0].lodLevel).to.equal(1);
+            octree.destroy();
         });
     });
 });

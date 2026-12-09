@@ -1372,8 +1372,20 @@ class GSplatOctreeInstance {
                     }
                 }
                 const placement = this.filePlacements[fileIndex];
-                if (placement && placement.resource !== octree.getFileResource(fileIndex)) {
-                    this.addFilePlacement(fileIndex);
+                const res = octree.getFileResource(fileIndex);
+                if (placement && res) {
+                    if (placement.resource !== res) {
+                        this.addFilePlacement(fileIndex);
+                    }
+                    const loaded = fileLoadedForm[fileIndex] || GSPLAT_FORM_FULL;
+                    const desiredRenderForm = Math.min(loaded, fileForm[fileIndex]);
+                    if ('renderForm' in res && res.renderForm !== desiredRenderForm) {
+                        res.renderForm = desiredRenderForm;
+                        for (const nodeIndex of placement.intervals.keys()) {
+                            this.nodeAllocId[nodeIndex] = GsplatAllocId.get();
+                        }
+                        this.dirtyModifiedPlacements = true;
+                    }
                 }
             }
         }

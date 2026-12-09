@@ -252,7 +252,7 @@ class GSplatChunkStoreParser {
     }
 
     canParse(context) {
-        return context.basename === 'index.bin';
+        return context.basename === 'index.bin' || context.basename === 'store.json';
     }
 
     /**
@@ -275,8 +275,11 @@ class GSplatChunkStoreParser {
         const get = target => new Promise((resolve, reject) => {
             http.get(target, options, (err, data) => (err ? reject(err) : resolve(data)));
         });
-        const tablesUrl = path.join(path.getDirectory(url.load), 'tables.bin');
-        Promise.all([get(url.load), get(tablesUrl)]).then(([index, tables]) => {
+        const cleanLoad = url.load.split('?')[0];
+        const dir = path.getDirectory(cleanLoad);
+        const indexUrl = path.getBasename(cleanLoad) === 'store.json' ? path.join(dir, 'index.bin') : url.load;
+        const tablesUrl = path.join(dir, 'tables.bin');
+        Promise.all([get(indexUrl), get(tablesUrl)]).then(([index, tables]) => {
             const store = readChunkStore(index, tables);
             let assetLoader = null;
             if (!asset?.options?.planDriven) {

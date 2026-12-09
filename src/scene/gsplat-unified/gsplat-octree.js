@@ -350,8 +350,15 @@ class GSplatOctree {
         this.nodeOffset = nodes.offset;
         this.nodeSplats = nodes.splats;
         this.nodeBoundsMinMax = nodes.bounds;
-        for (let n = 0; n < this.nodeCount; n++) {
-            if (nodes.file[n] >= 0) this.files[nodes.file[n]].lodLevel = nodes.level[n];
+        if (data.store?.unitLevel) {
+            const unitLevel = data.store.unitLevel;
+            for (let u = 0; u < this.files.length && u < unitLevel.length; u++) {
+                this.files[u].lodLevel = unitLevel[u];
+            }
+        } else {
+            for (let n = 0; n < this.nodeCount; n++) {
+                if (nodes.file[n] >= 0) this.files[nodes.file[n]].lodLevel = nodes.level[n];
+            }
         }
 
         this._initHierarchyCounts();
