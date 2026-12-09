@@ -4,7 +4,7 @@ import { Debug } from '../../core/debug.js';
 import { Tracing } from '../../core/tracing.js';
 import { TRACEID_OCTREE_RESOURCES } from '../../core/constants.js';
 import { GSPLAT_FORM_FULL } from './constants.js';
-import { createChunkStoreUnitResource } from './gsplat-unit-resource.js';
+import { GSplatTexturePool, createChunkStoreUnitResource } from './gsplat-unit-resource.js';
 // Temporary array reused to avoid allocations during cooldown ticking
 const _toDelete = [];
 
@@ -201,6 +201,16 @@ class GSplatOctree {
      * @private
      */
     _directResources = new Set();
+
+    /**
+     * Lazily allocated fallback ref-counted texture pool used by {@link upgradeUnitResourceParts}
+     * when callers omit `options.texturePool`, ensuring reused textures stay alive across
+     * superseded snapshot destruction.
+     *
+     * @type {GSplatTexturePool|null}
+     * @private
+     */
+    _unitTexturePool = null;
 
     /**
      * Reference counts for each file by file index. Index is fileIndex, value is reference count.
@@ -441,6 +451,7 @@ class GSplatOctree {
         this._requesters.clear();
         this._changedRequests.clear();
         this.onUnitReleased = null;
+        this._unitTexturePool = null;
 
         // Destroy and clear references
         this.assetLoader?.destroy();
@@ -605,6 +616,20 @@ class GSplatOctree {
         Debug.assert(unitIndex >= 0 && unitIndex < this.files.length);
         const prev = this.fileResources.get(unitIndex);
         const prevData = prev?.gsplatData;
+        const texturePool = options.texturePool ?? (this._unitTexturePool ??= new GSplatTexturePool());
+        if (prevData && !prevData.textureHandle) {
+            // Adopt unpooled textures into the pool before building the upgraded snapshot so
+            // destroying `prev` decrements their refcounts instead of destroying shared textures.
+            prevData.textureHandle = texturePool.createHandle([
+                prevData.means_l,
+                prevData.means_u,
+                prevData.sh0,
+                prevData.quats,
+                prevData.scales,
+                prevData.sh_labels,
+                prevData.sh_centroids
+            ]);
+        }
         const merged = {
             means_l: nextParts.means_l ?? prevData?.means_l ?? null,
             means_u: nextParts.means_u ?? prevData?.means_u ?? null,
@@ -617,6 +642,7 @@ class GSplatOctree {
         const centers = options.centers ?? prev?.centers ?? null;
         const built = createChunkStoreUnitResource(device, meta, merged, {
             ...options,
+            texturePool,
             url: options.url ?? this.files[unitIndex]?.url ?? '',
             centers,
             form
@@ -699,6 +725,7 @@ class GSplatOctree {
 
         // Plan-driven directly-registered unit: destroy safely and notify client fetcher
         if (this._directResources.delete(fileIndex)) {
+            const wasReferenced = this.fileRefCounts[fileIndex] > 0;
             const res = this.fileResources.get(fileIndex);
             this.fileResources.delete(fileIndex);
             this.fileLoadedForm[fileIndex] = 0;
@@ -707,7 +734,9 @@ class GSplatOctree {
                 res.destroy?.();
                 this._traceLodCounts();
             }
-            this.resourceVersion++;
+            if (wasReferenced) {
+                this.resourceVersion++;
+            }
             this.onUnitReleased?.(fileIndex);
             return;
         }

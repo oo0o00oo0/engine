@@ -598,10 +598,74 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
             expect(octree.cooldowns.size).to.equal(0);
             expect(releasedUnits).to.deep.equal([0, 2]);
             expect(pool.getRefCount(u2MeansL)).to.equal(0); // VRAM freed immediately, 0 cooldown ticks!
+            // Cooldown-0 retire of an already-dropped unit must NOT spuriously re-trigger a full LOD pass!
+            expect(world.fullUpdateWanted(cam)).to.equal(false);
 
             world.destroy();
             resource.destroy();
             pool.destroy();
+        });
+
+        it('keeps shared textures alive during upgradeUnitResourceParts even when options.texturePool is omitted', function () {
+            const { indexBuf, tablesBuf } = buildSyntheticStore({
+                version: 2,
+                components: 6,
+                groupsSpec: [{ id: 1, chunk: 1, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 16]] }],
+                unitsSpec: [{ level: 0, rows: 16 }]
+            });
+            const parsed = readChunkStore(indexBuf, tablesBuf);
+            const octree = new GSplatOctree('store/index.bin', parsed.data);
+
+            const ml = makeRgbaTex(device, 4, 4, 'unpooled_ml');
+            const mu = makeRgbaTex(device, 4, 4, 'unpooled_mu');
+            let mlDestroyed = 0;
+            const origDestroy = ml.destroy.bind(ml);
+            ml.destroy = () => {
+                mlDestroyed++;
+                origDestroy();
+            };
+
+            const initial = createChunkStoreUnitResource(device, parsed.unitMeta(0), {
+                means_l: ml,
+                means_u: mu
+            });
+            octree.registerUnitResource(0, initial.resource, initial.form);
+
+            const upgraded = octree.upgradeUnitResourceParts(0, device, parsed.unitMeta(0), {
+                sh0: makeRgbaTex(device, 4, 4, 'unpooled_sh0')
+            });
+            expect(upgraded.form).to.equal(GSPLAT_FORM_POINTS_COLOR);
+            expect(upgraded.resource.gsplatData.means_l).to.equal(ml);
+            expect(mlDestroyed).to.equal(0);
+
+            expect(octree.releaseUnitResource(0, true)).to.equal(true);
+            expect(mlDestroyed).to.equal(1);
+
+            octree.destroy();
+        });
+
+        it('treats SOG v2 with scales but missing quats as points form (no undeclared quats sampler)', function () {
+            const { indexBuf, tablesBuf } = buildSyntheticStore({
+                version: 2,
+                components: 6,
+                groupsSpec: [{ id: 1, chunk: 1, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 16]] }],
+                unitsSpec: [{ level: 0, rows: 16 }]
+            });
+            const parsed = readChunkStore(indexBuf, tablesBuf);
+
+            const built = createChunkStoreUnitResource(device, parsed.unitMeta(0), {
+                means_l: makeRgbaTex(device, 4, 4, 'sq_ml'),
+                means_u: makeRgbaTex(device, 4, 4, 'sq_mu'),
+                scales: makeRgbaTex(device, 4, 4, 'sq_scales')
+            });
+            expect(built.resource.streams.textures.has('quats')).to.equal(false);
+            expect(built.resource.streams.textures.has('scales')).to.equal(false);
+            const defines = new Map();
+            built.resource.configureMaterialDefines(defines);
+            expect(defines.has('SOG_POINTS')).to.equal(true);
+            expect(built.resource.parameters.has('sog_point_size')).to.equal(true);
+
+            built.resource.destroy();
         });
     });
 });

@@ -48,7 +48,7 @@ class GSplatSogResource extends GSplatResourceBase {
 
         // register externally-owned source textures for auto-binding (owned by gsplatData,
         // not destroyed here). Partial forms omit geometry (`quats`, `scales`) and/or `sh0`.
-        const hasGeometry = !!gsplatData.scales;
+        const hasGeometry = !!(gsplatData.scales && (meta.version === 3 || gsplatData.quats));
         const hasColour = !!gsplatData.sh0;
         this.streams.textures.set('means_l', gsplatData.means_l);
         this.streams.textures.set('means_u', gsplatData.means_u);
@@ -180,7 +180,8 @@ class GSplatSogResource extends GSplatResourceBase {
         }
 
         // a form without the shape draws each point at one size, and in one colour without the colour
-        if (!gsplatData.scales || !gsplatData.sh0) {
+        const hasGeometry = !!(gsplatData.scales && (meta.version === 3 || gsplatData.quats));
+        if (!hasGeometry || !gsplatData.sh0) {
             this.parameters.set('sog_point_size', meta.pointSize ?? 0.01);
             this.parameters.set('sog_point_color', meta.pointColor ?? [0.7, 0.7, 0.7]);
         }
@@ -209,7 +210,8 @@ class GSplatSogResource extends GSplatResourceBase {
         // the format version (v1 files have none): 2 and up dequantize through codebooks, 3 adds the
         // exp-map rotations, squared opacity and 24-bit SH labels
         defines.set('SOG_VERSION', meta.version ?? 1);
-        if (!gsplatData.scales) defines.set('SOG_POINTS', '');
+        const hasGeometry = !!(gsplatData.scales && (meta.version === 3 || gsplatData.quats));
+        if (!hasGeometry) defines.set('SOG_POINTS', '');
         if (!gsplatData.sh0) defines.set('SOG_NO_COLOR', '');
         for (const define of this._blindDefines) {
             defines.set(define, '');

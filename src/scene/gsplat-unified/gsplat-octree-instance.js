@@ -1528,7 +1528,7 @@ class GSplatOctreeInstance {
      * Also requests every file this instance waits for, with a load priority. The priority is
      * ranked by tier first - a region that shows nothing yet, then a node waiting for the nodes it
      * switches to - and within a tier by LOD level, coarsest first, and then by the node's
-     * {@link NodeInfo#worldDistanceSq}. So the view fills with coarse data first and then refines one
+     * {@link GSplatOctreeInstance#nodeDistSq}. So the view fills with coarse data first and then refines one
      * level at a time across the whole view, each level nearest the camera first. A file shared by
      * several nodes takes the highest priority of them. The requests are submitted to the octree,
      * which combines them with those of its other instances and issues them in

@@ -46,15 +46,16 @@ describe('GSplatLcc2Parser', function () {
         expect(Array.from(octree.nodeLevel)).to.deep.equal([1, 0, 0]);
 
         // each node references its range of a file, as the LCC2 node does
-        const ranges = octree.nodes.map((node, n) => {
-            const lod = node.lods[octree.nodeLevel[n]];
-            return [lod.fileIndex, lod.offset, lod.count];
-        });
+        const ranges = Array.from({ length: octree.nodeCount }, (_, n) => [
+            octree.nodeFile[n],
+            octree.nodeOffset[n],
+            octree.nodeSplats[n]
+        ]);
         expect(ranges).to.deep.equal([[0, 0, 50], [1, 0, 60], [1, 60, 40]]);
         expect(octree.files[1].url).to.equal('/scene/data/3dgs/0_1_0.sog');
         expect(octree.files.map(f => f.lodLevel)).to.deep.equal([1, 0, -1]);
 
-        expect(octree.nodes[2].bounds.getMin().toString()).to.equal('[1, 0, 0]');
+        expect(Array.from(octree.nodeBoundsMinMax.subarray(2 * 6, 2 * 6 + 3))).to.deep.equal([1, 0, 0]);
     });
 
     it('streams the environment from the file the root names, if any', function () {

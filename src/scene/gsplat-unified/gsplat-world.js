@@ -673,7 +673,7 @@ class GSplatWorld {
 
                 // collect pending removedCandidates (files removed by LOD changes
                 // but whose octree decRef hasn't been applied yet)
-                const immediate = inst.hasChunkPlan;
+                const immediate = inst.hasChunkPlan || inst.consumeImmediateEvict();
                 if (inst.removedCandidates && inst.removedCandidates.size) {
                     for (const fileIndex of inst.removedCandidates) {
                         newState.pendingReleases.push([inst.octree, fileIndex, immediate]);
