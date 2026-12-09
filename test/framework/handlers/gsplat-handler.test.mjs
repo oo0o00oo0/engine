@@ -2,6 +2,7 @@ import { expect } from 'chai';
 import { restore, stub } from 'sinon';
 
 import { GSplatHandler } from '../../../src/framework/handlers/gsplat.js';
+import { GSplatChunkStoreParser } from '../../../src/framework/parsers/gsplat-chunk-store.js';
 import { GSplatLcc2Parser } from '../../../src/framework/parsers/gsplat-lcc2.js';
 import { GSplatOctreeParser } from '../../../src/framework/parsers/gsplat-octree.js';
 import { PlyParser } from '../../../src/framework/parsers/ply.js';
@@ -39,6 +40,10 @@ describe('GSplatHandler (parser selection)', function () {
         expect(select('scene/office.lcc2')).to.be.an.instanceof(GSplatLcc2Parser);
     });
 
+    it('routes index.bin to the chunk-store parser', function () {
+        expect(select('stores/reef/index.bin')).to.be.an.instanceof(GSplatChunkStoreParser);
+    });
+
     it('returns no parser for an unrecognized extension', function () {
         expect(select('scene.xyz')).to.equal(null);
     });
@@ -53,8 +58,8 @@ describe('GSplatHandler (parser selection)', function () {
         expect(selectFor('scene.ply', 'scene.sog')).to.be.an.instanceof(SogBundleParser);
     });
 
-    it('exposes the five built-in parsers', function () {
-        expect(handler.parsers).to.have.lengthOf(5);
+    it('exposes the six built-in parsers', function () {
+        expect(handler.parsers).to.have.lengthOf(6);
     });
 
     it('parsers read maxRetries from the handler (not a hardcoded value)', function () {

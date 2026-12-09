@@ -47,12 +47,20 @@ class GSplatSogResource extends GSplatResourceBase {
         }
 
         // register externally-owned source textures for auto-binding (owned by gsplatData,
-        // not destroyed here)
+        // not destroyed here). Partial forms omit geometry (`quats`, `scales`) and/or `sh0`.
+        const hasGeometry = !!gsplatData.scales;
+        const hasColour = !!gsplatData.sh0;
         this.streams.textures.set('means_l', gsplatData.means_l);
         this.streams.textures.set('means_u', gsplatData.means_u);
-        this.streams.textures.set('quats', gsplatData.quats);
-        this.streams.textures.set('scales', gsplatData.scales);
-        this.streams.textures.set('sh0', gsplatData.sh0);
+        if (hasGeometry) {
+            if (gsplatData.quats) {
+                this.streams.textures.set('quats', gsplatData.quats);
+            }
+            this.streams.textures.set('scales', gsplatData.scales);
+        }
+        if (hasColour) {
+            this.streams.textures.set('sh0', gsplatData.sh0);
+        }
         if (hasSH) {
             this.streams.textures.set('sh_labels', gsplatData.sh_labels);
             this.streams.textures.set('sh_centroids', gsplatData.sh_centroids);
@@ -72,11 +80,17 @@ class GSplatSogResource extends GSplatResourceBase {
         // declarations and load functions for the read shader chunk
         const streams = [
             { name: 'means_l', format: PIXELFORMAT_RGBA8 },
-            { name: 'means_u', format: PIXELFORMAT_RGBA8 },
-            { name: 'quats', format: PIXELFORMAT_RGBA8 },
-            { name: 'scales', format: PIXELFORMAT_RGBA8 },
-            { name: 'sh0', format: PIXELFORMAT_RGBA8 }
+            { name: 'means_u', format: PIXELFORMAT_RGBA8 }
         ];
+        if (hasGeometry) {
+            if (gsplatData.quats) {
+                streams.push({ name: 'quats', format: PIXELFORMAT_RGBA8 });
+            }
+            streams.push({ name: 'scales', format: PIXELFORMAT_RGBA8 });
+        }
+        if (hasColour) {
+            streams.push({ name: 'sh0', format: PIXELFORMAT_RGBA8 });
+        }
         if (hasSH) {
             streams.push({ name: 'sh_labels', format: PIXELFORMAT_RGBA8 });
             streams.push({ name: 'sh_centroids', format: PIXELFORMAT_RGBA8 });
@@ -156,12 +170,19 @@ class GSplatSogResource extends GSplatResourceBase {
      * @private
      */
     _populateParameters() {
-        const { meta } = /** @type {GSplatSogData} */ (this.gsplatData);
+        const gsplatData = /** @type {GSplatSogData} */ (this.gsplatData);
+        const { meta } = gsplatData;
 
         // means
         if (meta.means) {
             this.parameters.set('means_mins', meta.means.mins);
             this.parameters.set('means_maxs', meta.means.maxs);
+        }
+
+        // a form without the shape draws each point at one size, and in one colour without the colour
+        if (!gsplatData.scales || !gsplatData.sh0) {
+            this.parameters.set('sog_point_size', meta.pointSize ?? 0.01);
+            this.parameters.set('sog_point_color', meta.pointColor ?? [0.7, 0.7, 0.7]);
         }
 
         if (!(meta.version >= 2)) {
@@ -188,6 +209,8 @@ class GSplatSogResource extends GSplatResourceBase {
         // the format version (v1 files have none): 2 and up dequantize through codebooks, 3 adds the
         // exp-map rotations, squared opacity and 24-bit SH labels
         defines.set('SOG_VERSION', meta.version ?? 1);
+        if (!gsplatData.scales) defines.set('SOG_POINTS', '');
+        if (!gsplatData.sh0) defines.set('SOG_NO_COLOR', '');
         for (const define of this._blindDefines) {
             defines.set(define, '');
         }

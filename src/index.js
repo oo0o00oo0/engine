@@ -238,6 +238,20 @@ export { GSplatVaryings } from './scene/gsplat-unified/gsplat-varyings.js';
 export { GSplatResourceBase } from './scene/gsplat/gsplat-resource-base.js';
 export { GSplatSogData } from './scene/gsplat/gsplat-sog-data.js';
 export { GSplatSogResource } from './scene/gsplat/gsplat-sog-resource.js';
+export {
+    GSPLAT_FORM_NONE,
+    GSPLAT_FORM_POINTS,
+    GSPLAT_FORM_POINTS_COLOR,
+    GSPLAT_FORM_NO_SH,
+    GSPLAT_FORM_FULL
+} from './scene/gsplat-unified/constants.js';
+export {
+    GSplatTexturePool,
+    createChunkStoreUnitResource,
+    inferUnitPartsForm,
+    prepareChunkStoreUnitResource
+} from './scene/gsplat-unified/gsplat-unit-resource.js';
+export { readChunkStore } from './framework/parsers/gsplat-chunk-store.js';
 
 // FRAMEWORK
 export * from './framework/constants.js';

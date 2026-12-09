@@ -1,9 +1,10 @@
-import { GSplatOctreeNode } from './gsplat-octree-node.js';
 import { buildLodTree } from './gsplat-lod-tree.js';
 import { path } from '../../core/path.js';
 import { Debug } from '../../core/debug.js';
 import { Tracing } from '../../core/tracing.js';
 import { TRACEID_OCTREE_RESOURCES } from '../../core/constants.js';
+import { GSPLAT_FORM_FULL } from './constants.js';
+import { createChunkStoreUnitResource } from './gsplat-unit-resource.js';
 // Temporary array reused to avoid allocations during cooldown ticking
 const _toDelete = [];
 
@@ -14,7 +15,6 @@ const _requestPriority = new Map();
 
 /**
  * @import { GSplatResource } from '../gsplat/gsplat-resource.js'
- * @import { GSplatOctreeNodeLod } from './gsplat-octree-node.js'
  * @import { GSplatAssetLoaderBase } from './gsplat-asset-loader-base.js'
  */
 
@@ -29,18 +29,49 @@ const _requestPriority = new Map();
  */
 class GSplatOctree {
     /**
-     * @type {GSplatOctreeNode[]}
+     * The number of nodes.
+     *
+     * @type {number}
      */
-    nodes;
+    nodeCount;
+
+    /**
+     * Per node, the file holding its level's splats, -1 for none.
+     *
+     * @type {Int32Array}
+     */
+    nodeFile;
+
+    /**
+     * Per node, the offset of its level's splats in that file; their count is
+     * {@link GSplatOctree#nodeSplats}.
+     *
+     * @type {Uint32Array}
+     */
+    nodeOffset;
 
     /**
      * Packed per-node axis-aligned bounds in octree local space for CPU hot paths (e.g. LOD).
-     * Length is {@link GSplatOctree.nodes}.length * 6. For node index `i`, base `b = i * 6`:
-     * `[minX, minY, minZ, maxX, maxY, maxZ]` matching {@link GSplatOctreeNode.bounds}.
+     * Length is {@link GSplatOctree#nodeCount} * 6. For node index `i`, base `b = i * 6`:
+     * `[minX, minY, minZ, maxX, maxY, maxZ]`.
      *
      * @type {Float32Array}
      */
     nodeBoundsMinMax;
+
+    /**
+     * Number of semantic groups in a chunk-native store (0 for legacy tree manifests).
+     *
+     * @type {number}
+     */
+    groupCount = 0;
+
+    /**
+     * Optional chunk-native group metadata (`{ id: Uint32Array, chunk: Int32Array }`).
+     *
+     * @type {{ id: Uint32Array, chunk: Int32Array }|null}
+     */
+    groups = null;
 
     /**
      * Index of each node's parent node, -1 for the top level nodes. Nodes are stored breadth first,
@@ -94,12 +125,19 @@ class GSplatOctree {
     loadedBelow;
 
     /**
-     * Per file, the nodes whose data it holds.
+     * The nodes grouped by the file holding their data: the nodes of file `f` are
+     * `_fileNodes[_fileNodeStart[f]]` up to `_fileNodes[_fileNodeStart[f + 1]]`.
      *
-     * @type {number[][]}
+     * @type {Uint32Array}
      * @private
      */
     _fileNodes;
+
+    /**
+     * @type {Uint32Array}
+     * @private
+     */
+    _fileNodeStart;
 
     /**
      * @type {{ url: string, lodLevel: number }[]}
@@ -124,6 +162,45 @@ class GSplatOctree {
      * @type {Map<number, GSplatResource>}
      */
     fileResources = new Map();
+
+    /**
+     * The desired form for each file, one of GSPLAT_FORM_*: full by default.
+     *
+     * @type {Uint8Array}
+     */
+    fileForm;
+
+    /**
+     * The form of each file's currently loaded resource, 0 while unloaded.
+     *
+     * @type {Uint8Array}
+     */
+    fileLoadedForm;
+
+    /**
+     * Monotonic version bumped whenever a unit resource is registered, upgraded, or released
+     * directly on this octree (plan-driven pure-consumer path).
+     *
+     * @type {number}
+     */
+    resourceVersion = 0;
+
+    /**
+     * Optional callback fired with `unitIndex` when a directly-registered unit resource is
+     * unloaded (for example on cooldown-0 world-state retire).
+     *
+     * @type {((unitIndex: number) => void)|null}
+     */
+    onUnitReleased = null;
+
+    /**
+     * File indices whose resources were supplied directly via {@link registerUnitResource} rather
+     * than loaded through {@link assetLoader}.
+     *
+     * @type {Set<number>}
+     * @private
+     */
+    _directResources = new Set();
 
     /**
      * Reference counts for each file by file index. Index is fileIndex, value is reference count.
@@ -218,7 +295,8 @@ class GSplatOctree {
 
     /**
      * @param {string} assetFileUrl - The file URL of the container asset.
-     * @param {Object} data - The parsed JSON data containing info, filenames and tree.
+     * @param {Object} data - The parsed manifest: `lodLevels`, `filenames`, and the nodes as a
+     * `tree`, or as flat arrays in `nodes` (see GSplatOctree#_flattenTree for their names).
      */
     constructor(assetFileUrl, data) {
 
@@ -232,8 +310,15 @@ class GSplatOctree {
             lodLevel: -1
         }));
 
-        // initialize per-file ref counts
+        // initialize per-file ref counts and form tracking
         this.fileRefCounts = new Int32Array(this.files.length);
+        this.fileForm = new Uint8Array(this.files.length).fill(GSPLAT_FORM_FULL);
+        this.fileLoadedForm = new Uint8Array(this.files.length);
+
+        if (data.groups?.id) {
+            this.groupCount = data.groups.id.length;
+            this.groups = data.groups;
+        }
 
         // parse optional environment field and resolve path
         if (data.environment) {
@@ -242,62 +327,22 @@ class GSplatOctree {
                 data.environment;
         }
 
-        // the nodes below the root of the tree, a manifest holding its data in the leaves only
-        // reorganized into a tree first
-        const nodesData = [];
-        this._extractHierarchy((data.hierarchical ? data : buildLodTree(data)).tree, nodesData);
-
-        // Create nodes from the extracted node data
-        this.nodes = nodesData.map((nodeData) => {
-            /** @type {GSplatOctreeNodeLod[]} */
-            const lods = [];
-
-            // Ensure we have exactly lodLevels entries
-            for (let i = 0; i < this.lodLevels; i++) {
-                const lodData = nodeData.lods[i.toString()];
-                if (lodData) {
-                    lods.push({
-                        file: this.files[lodData.file].url || '',
-                        // A level listed with no splats has nothing to load: give it no file, the
-                        // same as a level the manifest omits, so nothing downstream places or
-                        // fetches it.
-                        fileIndex: (lodData.count || 0) > 0 ? lodData.file : -1,
-                        offset: lodData.offset || 0,
-                        count: lodData.count || 0
-                    });
-
-                    // record LOD level for the file index
-                    this.files[lodData.file].lodLevel = i;
-                } else {
-                    // Missing LOD entry - fill with defaults
-                    lods.push({
-                        file: '',
-                        fileIndex: -1,
-                        offset: 0,
-                        count: 0
-                    });
-                }
-            }
-
-            return new GSplatOctreeNode(lods, nodeData.bound);
-        });
-
-        // precompute node bounds for CPU hot paths
-        const nodeCount = this.nodes.length;
-        const boundsFlat = new Float32Array(nodeCount * 6);
-        for (let i = 0; i < nodeCount; i++) {
-            const bounds = this.nodes[i].bounds;
-            const mn = bounds.getMin();
-            const mx = bounds.getMax();
-            const b = i * 6;
-            boundsFlat[b + 0] = mn.x;
-            boundsFlat[b + 1] = mn.y;
-            boundsFlat[b + 2] = mn.z;
-            boundsFlat[b + 3] = mx.x;
-            boundsFlat[b + 4] = mx.y;
-            boundsFlat[b + 5] = mx.z;
+        // The nodes, breadth first, in flat arrays: a chunk-native store's binary index gives them
+        // as they are (see GSplatChunkStoreParser), a manifest's tree is flattened into them, one
+        // holding its data in the leaves only reorganized into a tree first.
+        const nodes = data.nodes ?? this._flattenTree((data.hierarchical ? data : buildLodTree(data)).tree);
+        this.nodeCount = nodes.level.length;
+        this.parentIndex = nodes.parent;
+        this.childStart = nodes.childStart;
+        this.childCount = nodes.childCount;
+        this.nodeLevel = nodes.level;
+        this.nodeFile = nodes.file;
+        this.nodeOffset = nodes.offset;
+        this.nodeSplats = nodes.splats;
+        this.nodeBoundsMinMax = nodes.bounds;
+        for (let n = 0; n < this.nodeCount; n++) {
+            if (nodes.file[n] >= 0) this.files[nodes.file[n]].lodLevel = nodes.level[n];
         }
-        this.nodeBoundsMinMax = boundsFlat;
 
         this._initHierarchyCounts();
     }
@@ -308,18 +353,28 @@ class GSplatOctree {
      * @private
      */
     _initHierarchyCounts() {
-        const { nodes, parentIndex, childStart, childCount, nodeLevel } = this;
-        const nodeCount = nodes.length;
-        const own = new Float64Array(nodeCount);
+        const { nodeCount, nodeFile, parentIndex, childStart, childCount } = this;
+        const own = this.nodeSplats;
         const children = new Float64Array(nodeCount);
         const loadedBelow = new Int32Array(nodeCount);
-        const fileNodes = this.files.map(() => []);
 
+        // group the nodes by file: count the nodes of each file, then place them
+        const fileNodeStart = new Uint32Array(this.files.length + 1);
+        let withFile = 0;
         for (let n = 0; n < nodeCount; n++) {
-            const lod = nodes[n].lods[nodeLevel[n]];
-            own[n] = lod.count;
-            if (lod.fileIndex >= 0) {
-                fileNodes[lod.fileIndex].push(n);
+            if (nodeFile[n] >= 0) {
+                fileNodeStart[nodeFile[n] + 1]++;
+                withFile++;
+            }
+        }
+        for (let f = 0; f < this.files.length; f++) {
+            fileNodeStart[f + 1] += fileNodeStart[f];
+        }
+        const fileNodes = new Uint32Array(withFile);
+        const next = fileNodeStart.slice(0, this.files.length);
+        for (let n = 0; n < nodeCount; n++) {
+            if (nodeFile[n] >= 0) {
+                fileNodes[next[nodeFile[n]]++] = n;
             }
         }
 
@@ -330,7 +385,7 @@ class GSplatOctree {
             }
 
             // a node with no data needs nothing loaded to render
-            if (nodes[n].lods[nodeLevel[n]].fileIndex < 0) {
+            if (nodeFile[n] < 0) {
                 loadedBelow[n]++;
             }
             const parent = parentIndex[n];
@@ -339,10 +394,10 @@ class GSplatOctree {
             }
         }
 
-        this.nodeSplats = own;
         this.childrenSplats = children;
         this.loadedBelow = loadedBelow;
         this._fileNodes = fileNodes;
+        this._fileNodeStart = fileNodeStart;
     }
 
     /**
@@ -353,32 +408,39 @@ class GSplatOctree {
      * @private
      */
     _updateLoadedBelow(fileIndex, delta) {
-        const fileNodes = this._fileNodes;
-        if (!fileNodes) return;
-
-        const { parentIndex, loadedBelow } = this;
-        const list = fileNodes[fileIndex];
-        for (let i = 0; i < list.length; i++) {
-            for (let n = list[i]; n >= 0; n = parentIndex[n]) {
+        const { parentIndex, loadedBelow, _fileNodes: fileNodes, _fileNodeStart: start } = this;
+        for (let i = start[fileIndex], end = start[fileIndex + 1]; i < end; i++) {
+            for (let n = fileNodes[i]; n >= 0; n = parentIndex[n]) {
                 loadedBelow[n] += delta;
             }
         }
     }
 
     /**
-     * Destroys the octree and clears internal state. Does not force-unload resources as they may
-     * still be referenced by managers. Resources will be cleaned up when their reference counts
-     * reach zero through the normal cleanup mechanisms.
+     * Destroys the octree and clears internal state. Does not force-unload loader-owned resources
+     * as they may still be referenced by managers. Directly-registered unit resources are destroyed
+     * safely via {@link GSplatResourceBase#destroy} (which defers if still referenced).
      */
     destroy() {
         // Mark as destroyed so instances can detect forced cleanup
         this.destroyed = true;
 
+        // Safely destroy directly-registered unit resources (ref-count deferred if still rendering)
+        if (this._directResources.size > 0) {
+            for (const fileIndex of this._directResources) {
+                const res = this.fileResources.get(fileIndex);
+                res?.destroy?.();
+            }
+            this._directResources.clear();
+        }
+
         // Clear internal state
         this.fileResources.clear();
+        this.fileLoadedForm.fill(0);
         this.cooldowns.clear();
         this._requesters.clear();
         this._changedRequests.clear();
+        this.onUnitReleased = null;
 
         // Destroy and clear references
         this.assetLoader?.destroy();
@@ -409,19 +471,21 @@ class GSplatOctree {
     }
 
     /**
-     * Extracts every node below the root of the tree, breadth first, and fills in the hierarchy
-     * arrays. The root holds no data, its children are the top level nodes. Each node
-     * carries its `level`, the single LOD level of its `lods`.
+     * Flattens a manifest's tree: every node below the root, breadth first, into the arrays the
+     * octree keeps (the root holds no data, its children are the top level nodes). Each node holds
+     * the single LOD level `level` of its `lods`; the other levels a manifest lists for a node only
+     * name the level of their file.
      *
      * @param {Object} tree - The root of the tree.
-     * @param {Array} nodes - Array to collect the nodes.
+     * @returns {{ parent: Int32Array, childStart: Int32Array, childCount: Int32Array, level: Int16Array,
+     * file: Int32Array, offset: Uint32Array, splats: Float64Array, bounds: Float32Array }} The nodes.
      * @private
      */
-    _extractHierarchy(tree, nodes) {
+    _flattenTree(tree) {
+        const nodes = [];
         const parents = [];
         const starts = [];
         const counts = [];
-        const levels = [];
 
         for (const child of tree.children ?? []) {
             nodes.push(child);
@@ -429,30 +493,158 @@ class GSplatOctree {
         }
 
         for (let i = 0; i < nodes.length; i++) {
-            const node = nodes[i];
-            const children = node.children ?? [];
+            const children = nodes[i].children ?? [];
             starts.push(nodes.length);
             counts.push(children.length);
-            levels.push(node.level);
             for (const child of children) {
                 nodes.push(child);
                 parents.push(i);
             }
         }
 
-        // the node data is read as the leaf node data of a flat tree
-        for (let i = 0; i < nodes.length; i++) {
-            nodes[i] = { lods: nodes[i].lods ?? {}, bound: nodes[i].bound };
+        const nodeCount = nodes.length;
+        const level = new Int16Array(nodeCount);
+        const file = new Int32Array(nodeCount);
+        const offset = new Uint32Array(nodeCount);
+        const splats = new Float64Array(nodeCount);
+        const bounds = new Float32Array(nodeCount * 6);
+        for (let i = 0; i < nodeCount; i++) {
+            const { lods = {}, bound } = nodes[i];
+            level[i] = nodes[i].level;
+            for (const key in lods) {
+                this.files[lods[key].file].lodLevel = Number(key);
+            }
+            // A level listed with no splats has nothing to load: give it no file, the same as a
+            // level the manifest omits, so nothing downstream places or fetches it.
+            const lodData = lods[level[i]];
+            const count = lodData?.count || 0;
+            file[i] = lodData && count > 0 ? lodData.file : -1;
+            offset[i] = lodData?.offset || 0;
+            splats[i] = count;
+            bounds.set(bound.min, i * 6);
+            bounds.set(bound.max, i * 6 + 3);
         }
-
-        this.parentIndex = Int32Array.from(parents);
-        this.childStart = Int32Array.from(starts);
-        this.childCount = Int32Array.from(counts);
-        this.nodeLevel = Int16Array.from(levels);
+        return {
+            parent: Int32Array.from(parents),
+            childStart: Int32Array.from(starts),
+            childCount: Int32Array.from(counts),
+            level,
+            file,
+            offset,
+            splats,
+            bounds
+        };
     }
 
     getFileResource(fileIndex) {
         return this.fileResources.get(fileIndex);
+    }
+
+    /**
+     * Returns the currently loaded {@link GSPLAT_FORM_POINTS|GSPLAT_FORM_*} level of a unit
+     * (0 when not resident).
+     *
+     * @param {number} unitIndex - Unit / file index.
+     * @returns {number} Loaded form level.
+     */
+    getUnitForm(unitIndex) {
+        return this.fileLoadedForm[unitIndex] ?? 0;
+    }
+
+    /**
+     * Directly registers (or replaces for an in-place form upgrade) a ready GPU resource for a
+     * unit on a plan-driven store. The engine consumes the resource without touching
+     * {@link GSplatAssetLoader}. Any superseded direct resource is destroyed safely via
+     * {@link GSplatResourceBase#destroy} (deferring if still in a live world state).
+     *
+     * @param {number} unitIndex - Unit / file index.
+     * @param {GSplatResource} resource - Ready resource to install.
+     * @param {number} [form] - One of GSPLAT_FORM_POINTS..GSPLAT_FORM_FULL.
+     */
+    registerUnitResource(unitIndex, resource, form = GSPLAT_FORM_FULL) {
+        Debug.assert(unitIndex >= 0 && unitIndex < this.files.length);
+        if (this.destroyed || !resource) {
+            resource?.destroy?.();
+            return;
+        }
+
+        resource.antiAlias = this._antiAlias;
+        resource.releaseTextureSources?.();
+
+        const prev = this.fileResources.get(unitIndex);
+        const wasDirect = this._directResources.has(unitIndex);
+        this.fileResources.set(unitIndex, resource);
+        this._directResources.add(unitIndex);
+        this.fileLoadedForm[unitIndex] = form;
+        this.cooldowns.delete(unitIndex);
+
+        if (!prev) {
+            this._updateLoadedBelow(unitIndex, 1);
+            this._traceLodCounts();
+        } else if (prev !== resource && wasDirect) {
+            prev.destroy?.();
+        }
+
+        this.resourceVersion++;
+    }
+
+    /**
+     * Upgrades a unit's resource in place by merging newly arrived component textures onto its
+     * currently resident textures (reusing `centers` with zero GPU readback) and registering the
+     * resulting immutable {@link GSplatSogResource} snapshot.
+     *
+     * @param {number} unitIndex - Unit / file index.
+     * @param {import('../../platform/graphics/graphics-device.js').GraphicsDevice} device - Graphics device.
+     * @param {object} meta - Unit SOG v2 meta.
+     * @param {object} nextParts - Newly decoded component textures to merge in.
+     * @param {number} [form] - Target GSPLAT_FORM_* level (inferred if omitted).
+     * @param {object} [options] - Optional `texturePool`, `centers`, `url`.
+     * @returns {{ resource: GSplatResource, form: number }} Installed resource and form.
+     */
+    upgradeUnitResourceParts(unitIndex, device, meta, nextParts, form, options = {}) {
+        Debug.assert(unitIndex >= 0 && unitIndex < this.files.length);
+        const prev = this.fileResources.get(unitIndex);
+        const prevData = prev?.gsplatData;
+        const merged = {
+            means_l: nextParts.means_l ?? prevData?.means_l ?? null,
+            means_u: nextParts.means_u ?? prevData?.means_u ?? null,
+            sh0: nextParts.sh0 ?? prevData?.sh0 ?? null,
+            quats: nextParts.quats ?? prevData?.quats ?? null,
+            scales: nextParts.scales ?? prevData?.scales ?? null,
+            sh_labels: nextParts.sh_labels ?? prevData?.sh_labels ?? null,
+            sh_centroids: nextParts.sh_centroids ?? prevData?.sh_centroids ?? null
+        };
+        const centers = options.centers ?? prev?.centers ?? null;
+        const built = createChunkStoreUnitResource(device, meta, merged, {
+            ...options,
+            url: options.url ?? this.files[unitIndex]?.url ?? '',
+            centers,
+            form
+        });
+        this.registerUnitResource(unitIndex, built.resource, built.form);
+        return built;
+    }
+
+    /**
+     * Releases a directly-registered unit resource. When `force` is false (the default), skips
+     * unloading if any instance still holds a reference to the unit; when `force` is true,
+     * unloads unconditionally (deferred GPU destruction protects any in-flight world state).
+     *
+     * @param {number} unitIndex - Unit / file index.
+     * @param {boolean} [force] - Whether to unload even if referenced.
+     * @returns {boolean} True if the unit was unloaded.
+     */
+    releaseUnitResource(unitIndex, force = false) {
+        Debug.assert(unitIndex >= 0 && unitIndex < this.files.length);
+        if (!this._directResources.has(unitIndex)) {
+            return false;
+        }
+        if (!force && this.fileRefCounts[unitIndex] > 0) {
+            return false;
+        }
+        this.cooldowns.delete(unitIndex);
+        this.unloadResource(unitIndex);
+        return true;
     }
 
     /**
@@ -505,6 +697,21 @@ class GSplatOctree {
     unloadResource(fileIndex) {
         Debug.assert(fileIndex >= 0 && fileIndex < this.files.length);
 
+        // Plan-driven directly-registered unit: destroy safely and notify client fetcher
+        if (this._directResources.delete(fileIndex)) {
+            const res = this.fileResources.get(fileIndex);
+            this.fileResources.delete(fileIndex);
+            this.fileLoadedForm[fileIndex] = 0;
+            if (res) {
+                this._updateLoadedBelow(fileIndex, -1);
+                res.destroy?.();
+                this._traceLodCounts();
+            }
+            this.resourceVersion++;
+            this.onUnitReleased?.(fileIndex);
+            return;
+        }
+
         // If octree was destroyed, assetLoader is null - nothing to unload
         if (!this.assetLoader) {
             return;
@@ -518,6 +725,7 @@ class GSplatOctree {
         // Clean up loaded resource if present
         if (this.fileResources.has(fileIndex)) {
             this.fileResources.delete(fileIndex);
+            this.fileLoadedForm[fileIndex] = 0;
             this._updateLoadedBelow(fileIndex, -1);
 
             // trace updated LOD counts after change
@@ -571,7 +779,7 @@ class GSplatOctree {
      * promptly even when rendering is idle-gated.
      */
     evictUnreferenced() {
-        if (!this.assetLoader) {
+        if (!this.assetLoader && this._directResources.size === 0) {
             return;
         }
         this.cooldowns.forEach((_, fileIndex) => {
@@ -643,6 +851,7 @@ class GSplatOctree {
         if (res) {
             res.antiAlias = this._antiAlias;
             this.fileResources.set(fileIndex, res);
+            this.fileLoadedForm[fileIndex] = this.fileForm[fileIndex];
             this._updateLoadedBelow(fileIndex, 1);
 
             // The octree fully re-creates these resources on device loss, so the CPU-side

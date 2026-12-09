@@ -4,6 +4,12 @@ export default /* wgsl */`
 uniform means_mins: vec3f;
 uniform means_maxs: vec3f;
 
+#if defined(SOG_POINTS) || defined(SOG_NO_COLOR)
+    // a form without the shape or the colour: one size, and one colour
+    uniform sog_point_size: f32;
+    uniform sog_point_color: vec3f;
+#endif
+
 #if SOG_VERSION < 2
     // V1: linear min/max dequantization (no codebooks)
     uniform scales_mins: vec3f;
@@ -36,6 +42,10 @@ fn getCenter() -> vec3f {
     return sign(v) * (exp(abs(v)) - 1.0);
 }
 
+#ifdef SOG_POINTS
+fn getRotation() -> vec4f { return vec4f(1.0, 0.0, 0.0, 0.0); }
+fn getScale() -> vec3f { return vec3f(uniform.sog_point_size); }
+#else
 #if SOG_VERSION >= 3
 // decode rotation quaternion from a 24-bit exponential map in the quats rgb channels:
 // p = (b - 128) / 127, q = (cos t, sin t * p / |p|), t = |p| * pi / 2
@@ -80,9 +90,13 @@ fn getScale() -> vec3f {
     #endif
     return exp(logS);
 }
+#endif
 
 #endif
 
+#ifdef SOG_NO_COLOR
+fn getColor() -> vec4f { return vec4f(uniform.sog_point_color, 1.0); }
+#else
 fn getColor() -> vec4f {
     let c = textureLoad(sh0, splat.uv, 0);
     var rgb: vec3f;
@@ -103,8 +117,13 @@ fn getColor() -> vec4f {
         let logitAlpha = mix(uniform.sh0_mins.w, uniform.sh0_maxs.w, c.w);
         alpha = 1.0 / (1.0 + exp(-logitAlpha));
     #endif
+    #ifdef SOG_POINTS
+        // a point is opaque
+        alpha = 1.0;
+    #endif
     return vec4f(vec3f(0.5) + rgb * SH_C0, alpha);
 }
+#endif
 
 #include "gsplatSogSHVS"
 `;

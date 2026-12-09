@@ -22,13 +22,13 @@ const makeOctree = centers => new GSplatOctree('/scene/lod-meta.json', {
     }
 });
 
-// The distance passes read only the octree, the placement's node transform and the nodeInfos
-// array, so a focused test can supply exactly those rather than a fully constructed instance.
+// The distance passes read only the octree, the placement's node transform and nodeDistSq,
+// so a focused test can supply exactly those rather than a fully constructed instance.
 const makeInstance = (octree) => {
     const instance = Object.create(GSplatOctreeInstance.prototype);
     instance.octree = octree;
     instance.placement = { node: new GraphNode() };
-    instance.nodeInfos = octree.nodes.map(() => ({ worldDistanceSq: 0 }));
+    instance.nodeDistSq = new Float64Array(octree.nodeCount);
     instance._cameraPos = new Vec3();
     instance._cameraFwd = new Vec3();
     return instance;
@@ -37,13 +37,13 @@ const makeInstance = (octree) => {
 // Measures every node, parents first, as the cut does for the nodes it reaches.
 const measure = (instance, camera, params) => {
     instance.prepareDistances(camera, params);
-    for (let n = 0; n < instance.octree.nodes.length; n++) {
+    for (let n = 0; n < instance.octree.nodeCount; n++) {
         instance.measureTreeNode(n);
     }
 };
 
-// The distance a node info records, which it stores squared.
-const distanceOf = info => Math.sqrt(info.worldDistanceSq);
+// The distance recorded for a node, which it stores squared.
+const distanceOf = (instance, n) => Math.sqrt(instance.nodeDistSq[n]);
 
 // A camera node at the origin looking down -z. Only the properties the distance pass reads.
 const makeCamera = (projection, fov = 45) => {
@@ -59,10 +59,9 @@ describe('GSplatOctreeInstance#measureTreeNode', function () {
 
         measure(instance, makeCamera(PROJECTION_PERSPECTIVE), { lodBehindPenalty: 1 });
 
-        const [near, far, inside] = instance.nodeInfos;
-        expect(distanceOf(near)).to.be.closeTo(9, 1e-6);
-        expect(distanceOf(far)).to.be.closeTo(999, 1e-4);
-        expect(distanceOf(inside)).to.equal(0);
+        expect(distanceOf(instance, 0)).to.be.closeTo(9, 1e-6);
+        expect(distanceOf(instance, 1)).to.be.closeTo(999, 1e-4);
+        expect(distanceOf(instance, 2)).to.equal(0);
     });
 
     it('measures equal distances for nodes whose nearest faces are equally far, whatever their size', function () {
@@ -72,8 +71,7 @@ describe('GSplatOctreeInstance#measureTreeNode', function () {
 
         measure(instance, makeCamera(PROJECTION_PERSPECTIVE), { lodBehindPenalty: 1 });
 
-        const [small, big] = instance.nodeInfos;
-        expect(distanceOf(big)).to.be.closeTo(distanceOf(small), 1e-6);
+        expect(distanceOf(instance, 1)).to.be.closeTo(distanceOf(instance, 0), 1e-6);
     });
 
     it('measures orthographic distance the same way, so depth still orders nodes', function () {
@@ -83,9 +81,8 @@ describe('GSplatOctreeInstance#measureTreeNode', function () {
 
         measure(instance, makeCamera(PROJECTION_ORTHOGRAPHIC), { lodBehindPenalty: 1 });
 
-        const [near, far] = instance.nodeInfos;
-        expect(distanceOf(near)).to.be.closeTo(9, 1e-6);
-        expect(distanceOf(far)).to.be.closeTo(999, 1e-4);
+        expect(distanceOf(instance, 0)).to.be.closeTo(9, 1e-6);
+        expect(distanceOf(instance, 1)).to.be.closeTo(999, 1e-4);
     });
 
     it('measures distance in world units across placement scales', function () {
@@ -101,7 +98,7 @@ describe('GSplatOctreeInstance#measureTreeNode', function () {
         scaled.placement.node.setLocalScale(2, 2, 2);
         measure(scaled, camera, { lodBehindPenalty: 1 });
 
-        expect(distanceOf(scaled.nodeInfos[0])).to.be.closeTo(distanceOf(direct.nodeInfos[0]), 1e-4);
+        expect(distanceOf(scaled, 0)).to.be.closeTo(distanceOf(direct, 0), 1e-4);
     });
 
     it('compensates for the field of view', function () {
@@ -109,10 +106,10 @@ describe('GSplatOctreeInstance#measureTreeNode', function () {
         const instance = makeInstance(makeOctree([[0, 0, -100]]));
 
         measure(instance, makeCamera(PROJECTION_PERSPECTIVE, 45), { lodBehindPenalty: 1 });
-        const reference = distanceOf(instance.nodeInfos[0]);
+        const reference = distanceOf(instance, 0);
 
         measure(instance, makeCamera(PROJECTION_PERSPECTIVE, 90), { lodBehindPenalty: 1 });
-        expect(distanceOf(instance.nodeInfos[0])).to.be.above(reference * 2);
+        expect(distanceOf(instance, 0)).to.be.above(reference * 2);
     });
 
     it('keeps distances finite while the backbuffer has no size', function () {
@@ -127,9 +124,8 @@ describe('GSplatOctreeInstance#measureTreeNode', function () {
 
                 measure(instance, camera, { lodBehindPenalty: 1.5 });
 
-                const [near, far] = instance.nodeInfos;
-                expect(Number.isFinite(distanceOf(near)), `aspect ${aspectRatio}, horizontalFov ${horizontalFov}`).to.equal(true);
-                expect(distanceOf(near)).to.be.below(distanceOf(far));
+                expect(Number.isFinite(distanceOf(instance, 0)), `aspect ${aspectRatio}, horizontalFov ${horizontalFov}`).to.equal(true);
+                expect(distanceOf(instance, 0)).to.be.below(distanceOf(instance, 1));
             }
         }
     });
@@ -140,8 +136,7 @@ describe('GSplatOctreeInstance#measureTreeNode', function () {
 
             measure(instance, makeCamera(projection), { lodBehindPenalty: 3 });
 
-            const [front, behind] = instance.nodeInfos;
-            expect(distanceOf(behind)).to.be.above(distanceOf(front) * 2);
+            expect(distanceOf(instance, 1)).to.be.above(distanceOf(instance, 0) * 2);
         }
     });
 
@@ -167,8 +162,8 @@ describe('GSplatOctreeInstance#measureTreeNode', function () {
         expect(instance.measureTreeNode(1)).to.be.closeTo(64, 1e-6);
 
         // whatever made the parent farther, the child is recorded no nearer
-        instance.nodeInfos[0].worldDistanceSq = 1e6;
+        instance.nodeDistSq[0] = 1e6;
         expect(instance.measureTreeNode(1)).to.equal(1e6);
-        expect(instance.nodeInfos[1].worldDistanceSq).to.equal(1e6);
+        expect(instance.nodeDistSq[1]).to.equal(1e6);
     });
 });

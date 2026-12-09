@@ -46,6 +46,15 @@ class GSplatAssetLoader extends GSplatAssetLoaderBase {
     maxRetries = 2;
 
     /**
+     * Called with the URL of each file before its first load. What it returns is the data and
+     * the options the file's asset loads with: its SOG meta as the data, so none is fetched, or a
+     * `mapUrl` option naming where each texture is. Null loads every file from its URL alone.
+     *
+     * @type {((url: string) => { data?: object, options?: object }|undefined)|null}
+     */
+    describe = null;
+
+    /**
      * Set of URLs currently being loaded.
      *
      * @type {Set<string>}
@@ -206,8 +215,13 @@ class GSplatAssetLoader extends GSplatAssetLoaderBase {
         let asset = this._urlToAsset.get(url);
 
         if (!asset) {
-            // Create a new gsplat asset
-            asset = new Asset(url, 'gsplat', { url });
+            // Create a new gsplat asset. A URL that ends in a form is the file at the URL before
+            // it, loaded in that form.
+            const [file, form] = url.split('#form=');
+            const described = this.describe?.(file);
+            asset = form ?
+                new Asset(url, 'gsplat', { url: `${file}${file.includes('?') ? '&' : '?'}form=${form}` }, described?.data, { ...described?.options, form: +form }) :
+                new Asset(url, 'gsplat', { url }, described?.data, described?.options);
 
             // Assert that registry doesn't already have an asset for this URL
             // If it does, there's a code ownership issue - GSplatAssetLoader should be the only

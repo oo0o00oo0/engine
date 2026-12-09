@@ -59,10 +59,11 @@ class GSplatOctreeResource {
      * @param {object} assetLoader - Asset loader instance (framework-level object).
      * @ignore
      */
-    constructor(assetFileUrl, data, assetLoader) {
+    constructor(assetFileUrl, data, assetLoader = null) {
         this.octree = new GSplatOctree(assetFileUrl, data);
         this.octree.assetLoader = assetLoader;
-        this._aabb.setMinMax(new Vec3(data.tree.bound.min), new Vec3(data.tree.bound.max));
+        const bound = data.bound ?? data.tree.bound;
+        this._aabb.setMinMax(new Vec3(bound.min), new Vec3(bound.max));
         this.data = data;
         // Tree hierarchy is fully consumed by GSplatOctree above; null it out so this
         // retained reference doesn't keep the (typically large) tree data alive.
@@ -131,10 +132,10 @@ class GSplatOctreeResource {
     get numSplats() {
         if (this._numSplats === null) {
             let total = 0;
-            const nodes = this.octree?.nodes ?? [];
-            for (let i = 0; i < nodes.length; i++) {
-                // LOD 0 is the highest resolution; missing LOD entries have count 0
-                total += nodes[i].lods[0]?.count ?? 0;
+            const octree = this.octree;
+            for (let i = 0; i < (octree?.nodeCount ?? 0); i++) {
+                // LOD 0 is the highest resolution
+                if (octree.nodeLevel[i] === 0) total += octree.nodeSplats[i];
             }
             this._numSplats = total;
         }

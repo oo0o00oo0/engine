@@ -4,6 +4,9 @@ import { GSplatResource } from '../../scene/gsplat/gsplat-resource.js';
 import { GSplatSogData } from '../../scene/gsplat/gsplat-sog-data.js';
 import { GSplatSogResource } from '../../scene/gsplat/gsplat-sog-resource.js';
 import { checkSharedSogPalette, getSogTextureCache } from './sog-texture-cache.js';
+import {
+    GSPLAT_FORM_FULL, GSPLAT_FORM_NO_SH, GSPLAT_FORM_POINTS, GSPLAT_FORM_POINTS_COLOR
+} from '../../scene/gsplat-unified/constants.js';
 
 // combine the progress updates from multiple assets
 // and fire progress events on the target
@@ -84,6 +87,15 @@ const upgradeMeta = (meta) => {
     return result;
 };
 
+// the form each part of a file is first fetched in
+const SUB_FORM = {
+    means: GSPLAT_FORM_POINTS,
+    sh0: GSPLAT_FORM_POINTS_COLOR,
+    quats: GSPLAT_FORM_NO_SH,
+    scales: GSPLAT_FORM_NO_SH,
+    shN: GSPLAT_FORM_FULL
+};
+
 /**
  * @import { AppBase } from '../app-base.js'
  * @import { Asset } from '../asset/asset.js'
@@ -137,10 +149,22 @@ class SogParser {
             return;
         }
 
+        // The file loads in a form (see GSPLAT_FORM_*): the parts past it are not fetched, and
+        // the resource draws without them.
+        const form = asset.options?.form ?? GSPLAT_FORM_FULL;
+        if (form < GSPLAT_FORM_FULL) {
+            meta = { ...meta };
+            for (const sub in SUB_FORM) {
+                if (SUB_FORM[sub] > form) delete meta[sub];
+            }
+        }
+        const geometry = form >= GSPLAT_FORM_NO_SH;
+        const colour = form >= GSPLAT_FORM_POINTS_COLOR;
+
         // A manifest lacking a required texture fails before any download (v3 has no quats)
         const named = sub => meta[sub]?.files?.length ?? 0;
-        if (named('means') < 2 || (meta.version !== 3 && named('quats') < 1) || named('scales') < 1 || named('sh0') < 1 ||
-            (meta.shN && named('shN') < 2)) {
+        if (named('means') < 2 || (geometry && meta.version !== 3 && named('quats') < 1) || (geometry && named('scales') < 1) ||
+            (colour && named('sh0') < 1) || (meta.shN && named('shN') < 2)) {
             callback(`Error reading gsplat meta: ${url.original} [a required texture is not named]`);
             return;
         }
@@ -231,8 +255,8 @@ class SogParser {
             data.means_l = refs.means[0].texture;
             data.means_u = refs.means[1].texture;
             data.quats = refs.quats[0]?.texture ?? null;
-            data.scales = refs.scales[0].texture;
-            data.sh0 = refs.sh0[0].texture;
+            data.scales = refs.scales[0]?.texture ?? null;
+            data.sh0 = refs.sh0[0]?.texture ?? null;
             data.sh_centroids = refs.shN?.[0]?.texture;
             data.sh_labels = refs.shN?.[1]?.texture;
             data.blind = refs.blind.map(ref => ref.texture);

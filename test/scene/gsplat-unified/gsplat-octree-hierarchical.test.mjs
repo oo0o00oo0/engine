@@ -49,7 +49,7 @@ describe('GSplatOctree', function () {
     it('stores every node below the root breadth first, with its parent, children and level', function () {
         const octree = makeOctree();
 
-        expect(octree.nodes).to.have.lengthOf(9);
+        expect(octree.nodeCount).to.equal(9);
         expect(Array.from(octree.parentIndex)).to.deep.equal([-1, -1, A, A, B, A0, A1, A1, B0]);
         expect(Array.from(octree.childCount)).to.deep.equal([2, 1, 1, 2, 1, 0, 0, 0, 0]);
         expect(octree.childStart[A]).to.equal(A0);
@@ -57,9 +57,9 @@ describe('GSplatOctree', function () {
         expect(Array.from(octree.nodeLevel)).to.deep.equal(LEVELS);
 
         // each node holds its own level only
-        expect(octree.nodes[A1].lods[1].count).to.equal(90);
-        expect(octree.nodes[A1].lods[0].count).to.equal(0);
-        expect(octree.files[octree.nodes[A].lods[2].fileIndex].lodLevel).to.equal(2);
+        expect(octree.nodeSplats[A1]).to.equal(90);
+        expect(octree.nodeLevel[A1]).to.equal(1);
+        expect(octree.files[octree.nodeFile[A]].lodLevel).to.equal(2);
         expect(Array.from(octree.childrenSplats.subarray(0, 2))).to.deep.equal([210, 110]);
     });
 
@@ -90,8 +90,8 @@ describe('GSplatOctree', function () {
             }
         });
         expect(Array.from(octree.nodeLevel)).to.deep.equal([1, 0]);
-        expect(octree.nodes[0].lods[1].count).to.equal(40);
-        expect(octree.nodes[1].lods[0].count).to.equal(80);
+        expect(octree.nodeSplats[0]).to.equal(40);
+        expect(octree.nodeSplats[1]).to.equal(80);
     });
 });
 
@@ -117,7 +117,10 @@ const makeInstance = (loaded = new Set()) => {
         rangeMin: 0,
         rangeMax: 2,
         placement: { node: new GraphNode(), lodBaseDistance: 1, lodMultiplier: 3 },
-        nodeInfos: octree.nodes.map(() => ({ currentLod: -1, worldDistanceSq: 1 })),
+        nodeLod: new Int8Array(octree.nodeCount).fill(-1),
+        nodeDistSq: new Float64Array(octree.nodeCount).fill(1),
+        nodeAllocId: new Uint32Array(octree.nodeCount),
+        _chunkPlan: null,
         filePlacements: new Array(octree.files.length).fill(null),
         activePlacements: new Set(),
         pending: new Set(),
@@ -215,7 +218,7 @@ describe('GSplatOctreeInstance#_applyTreeCut', function () {
         // the allocator reached A0, A1 and B0 only, the leaves render in their place
         const instance = cut(new Set([A, B, A00, A10, A11, B00]), twoTier(0, 1), 1);
         expect(drawnNodes(instance)).to.deep.equal([A00, A10, A11, B00]);
-        expect([A10, A11, B00].map(n => instance.nodeInfos[n].worldDistanceSq)).to.deep.equal([4, 16, 36]);
+        expect([A10, A11, B00].map(n => instance.nodeDistSq[n])).to.deep.equal([4, 16, 36]);
     });
 
     it('holds the loaded children of a node rendering coarser until the rest of them load', function () {
@@ -321,7 +324,7 @@ describe('GSplatOctreeInstance#_applyTreeCut', function () {
         instance._applyTreeCut(0);
         const first = drawnNodes(instance);
         expect(first.length).to.be.greaterThan(0);
-        first.forEach(n => expect(instance.nodeInfos[n].currentLod).to.equal(LEVELS[n]));
+        first.forEach(n => expect(instance.nodeLod[n]).to.equal(LEVELS[n]));
 
         // the same cut again adds and removes nothing
         let changes = 0;
@@ -338,10 +341,10 @@ describe('GSplatBudgetBalancer#balance (tree)', function () {
 
     // The nodes the cut renders: down from the top to the first node it does not refine.
     const cutOf = (instance) => {
-        const { parentIndex, childStart, childCount, nodes } = instance.octree;
+        const { parentIndex, childStart, childCount, nodeCount } = instance.octree;
         const out = [];
         const stack = [];
-        for (let n = 0; n < nodes.length && parentIndex[n] < 0; n++) stack.push(n);
+        for (let n = 0; n < nodeCount && parentIndex[n] < 0; n++) stack.push(n);
         while (stack.length) {
             const n = stack.pop();
             if (instance.treeRefined[n] === instance.treeStamp) {
@@ -410,10 +413,15 @@ describe('buildLodTree', function () {
     };
 
     // Per level, the [file, offset, count] ranges of the tree nodes holding it.
-    const rangesOf = (octree, level) => octree.nodes.flatMap((node, n) => {
-        if (octree.nodeLevel[n] !== level || node.lods[level].count === 0) return [];
-        return [[node.lods[level].fileIndex, node.lods[level].offset, node.lods[level].count]];
-    }).sort((a, b) => a[1] - b[1]);
+    const rangesOf = (octree, level) => {
+        const out = [];
+        for (let n = 0; n < octree.nodeCount; n++) {
+            if (octree.nodeLevel[n] === level && octree.nodeSplats[n] > 0) {
+                out.push([octree.nodeFile[n], octree.nodeOffset[n], octree.nodeSplats[n]]);
+            }
+        }
+        return out.sort((a, b) => a[1] - b[1]);
+    };
 
     it('moves each level up to the highest node holding few enough splats in it', function () {
         const octree = new GSplatOctree('/scene/lod-meta.json', buildLodTree(makeFlat(), 40));
@@ -433,7 +441,7 @@ describe('buildLodTree', function () {
                 expect(total, `level ${level}, nodeSplats ${nodeSplats}`).to.equal([160, 80, 40][level]);
             }
             const { parentIndex, nodeLevel } = octree;
-            for (let n = 0; n < octree.nodes.length; n++) {
+            for (let n = 0; n < octree.nodeCount; n++) {
                 if (parentIndex[n] >= 0) expect(nodeLevel[n]).to.equal(nodeLevel[parentIndex[n]] - 1);
             }
         }

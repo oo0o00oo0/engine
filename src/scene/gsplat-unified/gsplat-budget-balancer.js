@@ -82,6 +82,8 @@ class GSplatBudgetBalancer {
 
         let total = 0;
         for (const [, inst] of octreeInstances) {
+            // Plan-driven chunk stores already fit the budget externally and bypass tree cuts.
+            if (inst.hasChunkPlan) continue;
             const index = instances.length;
             instances.push(inst);
 

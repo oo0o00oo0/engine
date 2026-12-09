@@ -512,15 +512,19 @@ class GSplatWorld {
                 }
             });
 
-            // check if any octree instances have moved enough to require LOD update
+            // check if any legacy (non-plan) octree instances or camera moved enough to require LOD update
+            let hasLegacyInstance = false;
             const threshold = this._gsplat.lodUpdateDistance;
             for (const [, inst] of this._octreeInstances) {
-                const moved = inst.testMoved(threshold);
-                anyOctreeMoved ||= moved;
+                if (!inst.hasChunkPlan) {
+                    hasLegacyInstance = true;
+                    const moved = inst.testMoved(threshold);
+                    anyOctreeMoved ||= moved;
+                }
             }
 
-            // check if camera has moved/rotated enough to require LOD update
-            cameraMovedOrRotatedForLod = this.testCameraMovedForLod(camera);
+            // check if camera has moved/rotated enough to require LOD update (legacy trees only)
+            cameraMovedOrRotatedForLod = hasLegacyInstance && this.testCameraMovedForLod(camera);
 
             this._awaitingLodUpdate = false;
         }
@@ -632,9 +636,7 @@ class GSplatWorld {
                         return;
                     }
                     p.ensureInstanceStreams(this._device);
-                    const octreeNodes = p.intervals.size > 0 ? inst.octree.nodes : null;
-                    const nodeInfos = octreeNodes ? inst.nodeInfos : null;
-                    const splatInfo = new GSplatInfo(this._device, p.resource, p, octreeNodes, nodeInfos);
+                    const splatInfo = new GSplatInfo(this._device, p.resource, p, p.intervals.size > 0 ? inst : null);
                     splats.push(splatInfo);
                 }
             });
@@ -671,9 +673,10 @@ class GSplatWorld {
 
                 // collect pending removedCandidates (files removed by LOD changes
                 // but whose octree decRef hasn't been applied yet)
+                const immediate = inst.hasChunkPlan;
                 if (inst.removedCandidates && inst.removedCandidates.size) {
                     for (const fileIndex of inst.removedCandidates) {
-                        newState.pendingReleases.push([inst.octree, fileIndex]);
+                        newState.pendingReleases.push([inst.octree, fileIndex, immediate]);
                     }
                     inst.removedCandidates.clear();
                 }
@@ -681,7 +684,7 @@ class GSplatWorld {
                 // collect file-release requests for files still in use
                 const toRelease = inst.getFileDecrements();
                 for (const fileIndex of toRelease) {
-                    newState.pendingReleases.push([inst.octree, fileIndex]);
+                    newState.pendingReleases.push([inst.octree, fileIndex, immediate]);
                 }
 
                 // skip ref counting in destroy — handled via pendingReleases above
@@ -760,7 +763,7 @@ class GSplatWorld {
         this.markSorted(version, count, camera, updateBounds, result);
         if (this._worldStates.get(version)) {
             // update order texture
-            this._workBuffer.setOrderData(orderData);
+            this._workBuffer.setOrderData(orderData, count);
         }
         return result;
     }
@@ -982,33 +985,37 @@ class GSplatWorld {
                 uploadedBlocks += splat.intervalAllocIds.length;
 
                 // Reset all node accumulators for this splat
-                if (splat.nodeInfos) {
+                if (splat.octreeInstance) {
                     for (const ni of splat.intervalNodeIndices) {
-                        splat.nodeInfos[ni].colorAccumulatedTranslation = 0;
+                        splat.octreeInstance.nodeColorTranslation[ni] = 0;
                     }
                 } else {
                     splat.colorAccumulatedTranslation = 0;
                 }
 
-                // Splat moved, need to re-sort
-                movedAny = true;
+                // Only a changed matrix moves splats: a re-copy for a parameter, modifier or
+                // one-shot request leaves every centre where the sorter has it, so the order stands
+                if (splat.movedLastUpdate) {
+                    movedAny = true;
+                }
 
             } else if (hasCameraMovement && splat.hasSphericalHarmonics) {
 
                 _splatsWithSH.push(splat);
 
-                if (splat.nodeInfos) {
+                if (splat.octreeInstance) {
                     // Per-node accumulation for octree splats, compared squared against the node's
                     // squared distance
                     const nodeIndices = splat.intervalNodeIndices;
                     const ratioSq = ratio * ratio;
+                    const { nodeColorTranslation, nodeDistSq } = splat.octreeInstance;
                     for (let j = 0; j < nodeIndices.length; j++) {
-                        const nodeInfo = splat.nodeInfos[nodeIndices[j]];
-                        const accumulated = nodeInfo.colorAccumulatedTranslation + translationDelta;
-                        nodeInfo.colorAccumulatedTranslation = accumulated;
-                        if (refreshAll || accumulated * accumulated >= ratioSq * Math.max(1, nodeInfo.worldDistanceSq)) {
+                        const ni = nodeIndices[j];
+                        const accumulated = nodeColorTranslation[ni] + translationDelta;
+                        nodeColorTranslation[ni] = accumulated;
+                        if (refreshAll || accumulated * accumulated >= ratioSq * Math.max(1, nodeDistSq[ni])) {
                             _changedColorAllocIds.add(splat.intervalAllocIds[j]);
-                            nodeInfo.colorAccumulatedTranslation = 0;
+                            nodeColorTranslation[ni] = 0;
                             uploadedBlocks++;
                         }
                     }
@@ -1070,10 +1077,15 @@ class GSplatWorld {
         if (this._octreeInstances.size === 0) return false;
         if (this._awaitingLodUpdate) return true;
         const threshold = this._gsplat.lodUpdateDistance;
+        let hasLegacyInstance = false;
         for (const [, inst] of this._octreeInstances) {
-            if (inst.wantsUpdate() || inst.testMoved(threshold)) return true;
+            if (inst.wantsUpdate()) return true;
+            if (!inst.hasChunkPlan) {
+                hasLegacyInstance = true;
+                if (inst.testMoved(threshold)) return true;
+            }
         }
-        return this.testCameraMovedForLod(camera);
+        return hasLegacyInstance && this.testCameraMovedForLod(camera);
     }
 
     /**
