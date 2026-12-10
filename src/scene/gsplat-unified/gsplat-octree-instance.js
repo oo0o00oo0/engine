@@ -412,7 +412,7 @@ class GSplatOctreeInstance {
      * Active direct chunk draw plan set via {@link setChunkPlan}, or null when legacy octree
      * streaming is active.
      *
-     * @type {object|null}
+     * @type {{ targetLevel: ArrayLike<number>, floorLevel: ArrayLike<number>|null, form: ArrayLike<number>|null }|null}
      */
     get chunkPlan() {
         return this._chunkPlan;
