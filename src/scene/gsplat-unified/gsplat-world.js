@@ -12,7 +12,7 @@ import { GSplatWorldState } from './gsplat-world-state.js';
 import { GSplatPlacementStateTracker } from './gsplat-placement-state-tracker.js';
 import { GSplatBudgetBalancer } from './gsplat-budget-balancer.js';
 import { LOD_DEBUG_COLORS } from './gsplat-lod-colors.js';
-import { GSPLAT_BUDGET_LIMIT, GSPLAT_DEBUG_LOD, GSPLAT_DEBUG_SH_UPDATE, PROJECTION_ORTHOGRAPHIC } from '../constants.js';
+import { GSPLAT_BUDGET_LIMIT, GSPLAT_DEBUG_LOD, GSPLAT_DEBUG_SH_UPDATE, PROJECTION_ORTHOGRAPHIC, WORKBUFFER_UPDATE_ALWAYS } from '../constants.js';
 
 /**
  * @import { GraphicsDevice } from '../../platform/graphics/graphics-device.js'
@@ -34,6 +34,9 @@ const _cameraDeltas = { translationDelta: 0, refreshAll: false };
 const tempUniqueOctrees = new Set();
 const tempEvictOctrees = new Set();
 const _queuedSplats = new Set();
+const _rebuildSplats = [];
+const _rebuildAllocIds = new Set();
+const _activeBakedAllocIds = new Set();
 const _updatedSplats = [];
 const _splatsWithSH = [];
 const _changedColorAllocIds = new Set();
@@ -130,6 +133,16 @@ class GSplatWorld {
     /** @type {Map<number, MemBlock>} */
     _allocationMap = new Map();
 
+    /**
+     * Per-placement last baked work-buffer state, keyed by `GSplatInfo#allocId`. Preserves
+     * dirty-version, format-version, resource, and transform tracking across world-state
+     * transitions so partial work-buffer rebuilds never swallow a placement or parent dirty bump.
+     *
+     * @type {Map<number, { dirtyVersion: number, formatVersion: number, resourceId: number, worldTransform: Mat4 }>}
+     * @private
+     */
+    _bakedStates = new Map();
+
     /** @type {Vec3} */
     _lastColorUpdateCameraPos = new Vec3(Infinity, Infinity, Infinity);
 
@@ -215,6 +228,7 @@ class GSplatWorld {
         this._octreeInstancesToDestroy.length = 0;
 
         this._workBuffer.destroy();
+        this._bakedStates.clear();
     }
 
     // --- read-only accessors (the one-way contract: manager reads, never reassigns) ---
@@ -352,6 +366,7 @@ class GSplatWorld {
             this._workBuffer.destroy();
             this._workBuffer = new GSplatWorkBuffer(this._device, currentFormat);
             this._workBufferFormatVersion = this._workBuffer.format.extraStreamsVersion;
+            this._bakedStates.clear();
             this._workBufferRebuildRequired = true;
             result.bufferRecreated = true;
             result.sortNeeded = true;
@@ -825,10 +840,52 @@ class GSplatWorld {
      * for the CPU-sort renderer, whose frustum-culler storage buffers are not allocated.
      * @private
      */
+    /**
+     * Checks whether a placement's live dirty state, format, resource, or world transform differs
+     * from what was last baked into this world's work buffer.
+     *
+     * @param {GSplatInfo} splat - Active splat info.
+     * @returns {boolean} True when all blocks of `splat` must be re-rendered to the work buffer.
+     * @private
+     */
+    _isBakedStateStale(splat) {
+        const baked = this._bakedStates.get(splat.allocId);
+        if (!baked) return true;
+        if (baked.dirtyVersion !== splat._getDirtyVersion()) return true;
+        if (baked.formatVersion !== (splat.resource?.format?.extraStreamsVersion ?? -1)) return true;
+        if (baked.resourceId !== (splat.resource?.id ?? -1)) return true;
+        const source = splat._getDirtySource?.();
+        if (source && source.workBufferUpdate === WORKBUFFER_UPDATE_ALWAYS) return true;
+        return !baked.worldTransform.equals(splat.node.getWorldTransform());
+    }
+
+    /**
+     * Records the current synced state of `splat` as baked in this world's work buffer.
+     *
+     * @param {GSplatInfo} splat - Splat info whose `update()` has just run.
+     * @private
+     */
+    _recordBakedState(splat) {
+        const dirtyVersion = splat._lastDirtyVersion;
+        const formatVersion = splat.resource?.format?.extraStreamsVersion ?? -1;
+        const resourceId = splat.resource?.id ?? -1;
+        let baked = this._bakedStates.get(splat.allocId);
+        if (!baked) {
+            baked = { dirtyVersion, formatVersion, resourceId, worldTransform: splat.previousWorldTransform.clone() };
+            this._bakedStates.set(splat.allocId, baked);
+        } else {
+            baked.dirtyVersion = dirtyVersion;
+            baked.formatVersion = formatVersion;
+            baked.resourceId = resourceId;
+            baked.worldTransform.copy(splat.previousWorldTransform);
+        }
+    }
+
     rebuildWorkBuffer(worldState, count, forceFullRebuild, camera, updateBounds) {
         // resize work buffer if needed
         const textureSize = worldState.textureSize;
-        if (textureSize !== this._workBuffer.textureSize) {
+        const resized = textureSize !== this._workBuffer.textureSize;
+        if (resized) {
             this._workBuffer.resize(textureSize);
         }
 
@@ -840,14 +897,52 @@ class GSplatWorld {
             this._workBuffer.frustumCuller.updateTransformsData(worldState.boundsGroups);
         }
 
-        // Render splats to work buffer: full rebuild renders all, partial renders only changed
-        const renderAll = forceFullRebuild || worldState.fullRebuild;
-        const splatsToRender = renderAll ? worldState.splats : worldState.needsUpload;
-        const changedAllocIds = renderAll ? null : worldState.needsUploadIds;
+        // Render splats to work buffer: full rebuild renders all, partial renders newly allocated
+        // blocks PLUS any placement whose dirtyVersion/format/resource/transform changed since its
+        // previous bake (preventing world-state transitions from swallowing paint/parameter dirties).
+        const renderAll = forceFullRebuild || worldState.fullRebuild || resized;
+        let splatsToRender;
+        let changedAllocIds;
+        if (renderAll) {
+            splatsToRender = worldState.splats;
+            changedAllocIds = null;
+        } else {
+            _rebuildSplats.length = 0;
+            _queuedSplats.clear();
+            _rebuildAllocIds.clear();
+            for (let i = 0; i < worldState.needsUpload.length; i++) {
+                const s = worldState.needsUpload[i];
+                if (!_queuedSplats.has(s)) {
+                    _queuedSplats.add(s);
+                    _rebuildSplats.push(s);
+                }
+            }
+            for (const allocId of worldState.needsUploadIds) {
+                _rebuildAllocIds.add(allocId);
+            }
+            for (let i = 0; i < worldState.splats.length; i++) {
+                const s = worldState.splats[i];
+                if (!this._isBakedStateStale(s)) continue;
+                if (!_queuedSplats.has(s)) {
+                    _queuedSplats.add(s);
+                    _rebuildSplats.push(s);
+                }
+                const allocIds = s.intervalAllocIds;
+                if (allocIds.length > 0) {
+                    for (let j = 0; j < allocIds.length; j++) {
+                        _rebuildAllocIds.add(allocIds[j]);
+                    }
+                } else {
+                    _rebuildAllocIds.add(s.allocId);
+                }
+            }
+            splatsToRender = _rebuildSplats;
+            changedAllocIds = _rebuildAllocIds;
+        }
 
         if (splatsToRender.length > 0) {
             const totalBlocks = this._allocationMap.size;
-            const uploadBlocks = renderAll ? totalBlocks : worldState.needsUploadIds.size;
+            const uploadBlocks = renderAll ? totalBlocks : changedAllocIds.size;
 
             // accumulate buffer copy stats for this frame
             this._bufferCopyUploaded += uploadBlocks;
@@ -856,15 +951,31 @@ class GSplatWorld {
             this._workBuffer.render(splatsToRender, camera, this.getDebugColors(), changedAllocIds);
         }
 
+        if (!renderAll) {
+            _rebuildSplats.length = 0;
+            _queuedSplats.clear();
+            _rebuildAllocIds.clear();
+        }
+
         // a full rebuild evaluated the colors of all splats for this camera
         if (renderAll) {
             this._recordColorView(camera);
         }
 
-        // update all splats to sync their transforms (prevents redundant re-render later)
+        // update all splats to sync their transforms & dirty versions, and record baked states
+        _activeBakedAllocIds.clear();
         for (let i = 0; i < worldState.splats.length; i++) {
-            worldState.splats[i].update();
+            const splat = worldState.splats[i];
+            splat.update();
+            this._recordBakedState(splat);
+            _activeBakedAllocIds.add(splat.allocId);
         }
+        for (const allocId of this._bakedStates.keys()) {
+            if (!_activeBakedAllocIds.has(allocId)) {
+                this._bakedStates.delete(allocId);
+            }
+        }
+        _activeBakedAllocIds.clear();
 
         // update camera tracking for color updates
         this.updateColorCameraTracking(camera);
@@ -1044,6 +1155,9 @@ class GSplatWorld {
         // Batch render all updated splats in a single render pass
         if (_updatedSplats.length > 0) {
             this._workBuffer.render(_updatedSplats, camera, this.getDebugColors());
+            for (let i = 0; i < _updatedSplats.length; i++) {
+                this._recordBakedState(_updatedSplats[i]);
+            }
             _updatedSplats.length = 0;
         }
 

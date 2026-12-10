@@ -409,6 +409,16 @@ class GSplatOctreeInstance {
     }
 
     /**
+     * Active direct chunk draw plan set via {@link setChunkPlan}, or null when legacy octree
+     * streaming is active.
+     *
+     * @type {object|null}
+     */
+    get chunkPlan() {
+        return this._chunkPlan;
+    }
+
+    /**
      * Returns the count of resources pending load or prefetch, including environment if loading.
      *
      * @type {number}
