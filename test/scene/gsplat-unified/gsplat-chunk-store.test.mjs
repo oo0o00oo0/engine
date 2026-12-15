@@ -504,6 +504,40 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
             expect(pool.getRefCount(paletteTex)).to.equal(0);
         });
 
+        // Catches a floor fetched below its target's form staying pending forever (loadingCount > 0).
+        it('requests and settles a coarse floor at its own floorForm, below its target\'s form', function () {
+            const { parsed, resource, octree } = makeTwoGroupStore();
+            const pool = new GSplatTexturePool();
+            const paletteTex = pool.retain(makeRgbaTex(device, 960, 4, 'palette0'));
+            const inst = new GSplatOctreeInstance(device, octree, new GSplatPlacement(resource, new GraphNode('store'), 0));
+
+            inst.setChunkPlan({
+                targetLevel: Int8Array.of(0, -1),
+                floorLevel: Int8Array.of(2, -1),
+                form: Uint8Array.of(GSPLAT_FORM_FULL, GSPLAT_FORM_NONE),
+                floorForm: Uint8Array.of(GSPLAT_FORM_NO_SH, GSPLAT_FORM_NONE)
+            });
+            inst.applyLodChanges({});
+            expect(octree.fileForm[2]).to.equal(GSPLAT_FORM_FULL);
+            expect(octree.fileForm[0]).to.equal(GSPLAT_FORM_NO_SH);
+            expect([...inst.prefetchPending].sort()).to.deep.equal([0, 2]);
+
+            octree.registerUnitResource(0, makeUnitRes(parsed, pool, 0, GSPLAT_FORM_NO_SH, paletteTex).resource, GSPLAT_FORM_NO_SH);
+            inst.update();
+            inst.applyLodChanges({});
+            expect([...inst.prefetchPending]).to.deep.equal([2]);
+
+            octree.registerUnitResource(2, makeUnitRes(parsed, pool, 2, GSPLAT_FORM_FULL, paletteTex).resource, GSPLAT_FORM_FULL);
+            inst.update();
+            inst.applyLodChanges({});
+            expect(drawnLevelsByGroup(inst)).to.deep.equal([0, -1]);
+            expect(inst.prefetchPending.size).to.equal(0);
+
+            inst.destroy();
+            resource.destroy();
+            pool.destroy();
+        });
+
         it('evicts dropped units with cooldown 0 on first sorted GSplatWorld retire (resident == planned)', function () {
             const { parsed, resource, octree } = makeTwoGroupStore();
             const pool = new GSplatTexturePool();

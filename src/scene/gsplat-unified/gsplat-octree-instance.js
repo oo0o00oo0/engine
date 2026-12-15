@@ -165,10 +165,10 @@ class GSplatOctreeInstance {
     _resourceVersionSeen = 0;
 
     /**
-     * Active direct chunk draw plan (`{ targetLevel, floorLevel, form }`) for plan-driven stores,
+     * Active direct chunk draw plan (`{ targetLevel, floorLevel, form, floorForm }`) for plan-driven stores,
      * or null when using the legacy distance-cut scheduler.
      *
-     * @type {{ targetLevel: ArrayLike<number>, floorLevel: ArrayLike<number>|null, form: ArrayLike<number>|null }|null}
+     * @type {{ targetLevel: ArrayLike<number>, floorLevel: ArrayLike<number>|null, form: ArrayLike<number>|null, floorForm: ArrayLike<number>|null }|null}
      * @private
      */
     _chunkPlan = null;
@@ -427,7 +427,7 @@ class GSplatOctreeInstance {
      * Active direct chunk draw plan set via {@link setChunkPlan}, or null when legacy octree
      * streaming is active.
      *
-     * @type {{ targetLevel: ArrayLike<number>, floorLevel: ArrayLike<number>|null, form: ArrayLike<number>|null }|null}
+     * @type {{ targetLevel: ArrayLike<number>, floorLevel: ArrayLike<number>|null, form: ArrayLike<number>|null, floorForm: ArrayLike<number>|null }|null}
      */
     get chunkPlan() {
         return this._chunkPlan;
@@ -557,7 +557,7 @@ class GSplatOctreeInstance {
      * nothing until floor arrives, and releases dropped units immediately (cooldown 0) on the
      * first sorted world-state retire.
      *
-     * @param {{ targetLevel: ArrayLike<number>, floorLevel?: ArrayLike<number>|null, form?: ArrayLike<number>|null }|null} plan - Per-group
+     * @param {{ targetLevel: ArrayLike<number>, floorLevel?: ArrayLike<number>|null, form?: ArrayLike<number>|null, floorForm?: ArrayLike<number>|null }|null} plan - Per-group
      * plan arrays indexed by store group order, or `null` to clear the plan.
      */
     setChunkPlan(plan) {
@@ -581,7 +581,8 @@ class GSplatOctreeInstance {
         this._chunkPlan = {
             targetLevel: plan.targetLevel,
             floorLevel: plan.floorLevel ?? null,
-            form: plan.form ?? null
+            form: plan.form ?? null,
+            floorForm: plan.floorForm ?? null
         };
         this.needsLodUpdate = true;
     }
@@ -1276,7 +1277,7 @@ class GSplatOctreeInstance {
     }
 
     /**
-     * Directly applies the active chunk draw plan (`{ targetLevel, floorLevel, form }`),
+     * Directly applies the active chunk draw plan (`{ targetLevel, floorLevel, form, floorForm }`),
      * bypassing {@link GSplatBudgetBalancer}, `CUT_FALLBACK`, `_retainRegion`, and
      * {@link GSplatAssetLoader}. Each planned group draws `targetLevel` if resident, else
      * `floorLevel` (never finer than `targetLevel`) if resident, else nothing until floor
@@ -1311,7 +1312,7 @@ class GSplatOctreeInstance {
             while (groups < nodeCount && parentIndex[groups] < 0) groups++;
         }
 
-        const { targetLevel, floorLevel, form } = plan;
+        const { targetLevel, floorLevel, form, floorForm } = plan;
         const groupLimit = Math.min(groups, targetLevel.length);
         const drawn = /** @type {Int32Array} */ (this._drawnNext);
         const drawStamp = /** @type {Uint32Array} */ (this._drawStamp);
@@ -1334,6 +1335,7 @@ class GSplatOctreeInstance {
         for (let g = 0; g < groupLimit; g++) {
             const target = targetLevel[g];
             const reqForm = form ? form[g] : GSPLAT_FORM_FULL;
+            const reqFloorForm = floorForm ? floorForm[g] : reqForm;
             if (target < 0 || target >= levels || reqForm <= GSPLAT_FORM_NONE) {
                 continue;
             }
@@ -1350,12 +1352,13 @@ class GSplatOctreeInstance {
             const floorNode = floor >= 0 ? (levels - 1 - floor) * groups + g : -1;
             const floorFile = floorNode >= 0 && floorNode < nodeCount ? nodeFile[floorNode] : -1;
 
-            // Record maximum requested form on both target and floor units (fixes T7 structurally).
+            // Record maximum requested form on both target and floor units (fixes T7 structurally);
+            // a floor clamped onto its target shares the file, so the max keeps the target's form.
             if (targetFile >= 0 && reqForm > fileForm[targetFile]) {
                 fileForm[targetFile] = reqForm;
             }
-            if (floorFile >= 0 && reqForm > fileForm[floorFile]) {
-                fileForm[floorFile] = reqForm;
+            if (floorFile >= 0 && reqFloorForm > fileForm[floorFile]) {
+                fileForm[floorFile] = reqFloorForm;
             }
 
             const targetReady = targetFile >= 0 && fileResources.has(targetFile);
@@ -1364,7 +1367,7 @@ class GSplatOctreeInstance {
             if (targetFile >= 0 && (!targetReady || fileLoadedForm[targetFile] < reqForm)) {
                 this.prefetchPending.add(targetFile);
             }
-            if (floorFile >= 0 && (!floorReady || fileLoadedForm[floorFile] < reqForm)) {
+            if (floorFile >= 0 && reqFloorForm > GSPLAT_FORM_NONE && (!floorReady || fileLoadedForm[floorFile] < reqFloorForm)) {
                 this.prefetchPending.add(floorFile);
             }
 
