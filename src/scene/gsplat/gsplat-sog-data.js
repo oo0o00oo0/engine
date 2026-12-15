@@ -19,6 +19,10 @@ import glslSogCentersPS from '../shader-lib/glsl/chunks/gsplat/frag/gsplatSogCen
 import wgslSogCentersPS from '../shader-lib/wgsl/chunks/gsplat/frag/gsplatSogCenters.js';
 
 /**
+ * @import { GraphicsDevice } from '../../platform/graphics/graphics-device.js'
+ */
+
+/**
  * A holder's handle on its source textures, which may be shared with other holders. Issued by the
  * texture cache of the framework-level SOG parsers.
  *
@@ -244,6 +248,15 @@ class GSplatSogData {
     codebookTexture = null;
 
     /**
+     * Whether this data destroys its {@link codebookTexture}: false when a texture pool shares
+     * it between the units of a store.
+     *
+     * @type {boolean}
+     * @ignore
+     */
+    _ownsCodebookTexture = true;
+
+    /**
      * URL of the asset, used for debugging texture names.
      */
     url = '';
@@ -287,7 +300,9 @@ class GSplatSogData {
             this.sh_labels?.destroy();
             this.blind.forEach(t => t.destroy());
         }
-        this.codebookTexture?.destroy();
+        if (this._ownsCodebookTexture) {
+            this.codebookTexture?.destroy();
+        }
         this.codebookTexture = null;
     }
 
@@ -362,7 +377,7 @@ class GSplatSogData {
 
         // ensure V2 codebooks are patched before the CPU iterator indexes them; the GPU flow
         // does this via prepareCodebook(), but decompress runs without that path.
-        this._patchCodebooks();
+        GSplatSogData.patchCodebooks(this.meta);
 
         const { shBands, meta } = this;
         // f_rest columns: 45 (3 bands, lower bands zero-padded) or 72 with a 4th band
@@ -533,13 +548,14 @@ class GSplatSogData {
      * - .b = shN codebook
      * - .a = 0 (unused)
      *
-     * @private
+     * @param {GraphicsDevice} device - The graphics device.
+     * @param {object} meta - The SOG meta holding the codebooks.
+     * @param {string} name - The texture name.
+     * @returns {Texture} The codebook texture.
+     * @ignore
      */
-    _createCodebookTexture() {
-        Debug.assert(!this.codebookTexture, 'GSplatSogData: codebookTexture already exists - _createCodebookTexture() should only be called once per data instance.');
-
-        const device = this.means_l.device;
-        const { scales, sh0, shN } = this.meta;
+    static createCodebookTexture(device, meta, name) {
+        const { scales, sh0, shN } = meta;
 
         // scales and sh0 codebooks are mandatory for full V2/V3; partial forms may omit them
         const scalesCb = scales?.codebook;
@@ -558,9 +574,8 @@ class GSplatSogData {
         }
         // .a unused (stays 0 from Float32Array init; .b also 0 when no SH)
 
-        const urlSuffix = this.url ? `_${this.url}` : '';
-        this.codebookTexture = new Texture(device, {
-            name: `sogCodebook${urlSuffix}`,
+        return new Texture(device, {
+            name,
             width: 256,
             height: 1,
             format: PIXELFORMAT_RGBA32F,
@@ -579,11 +594,12 @@ class GSplatSogData {
      * in the wild renderable by synthesizing a plausible value so downstream sampling never
      * produces NaN. Required for both GPU rendering and CPU decompression flows.
      *
-     * @private
+     * @param {object} meta - The SOG meta holding the codebooks.
+     * @ignore
      */
-    _patchCodebooks() {
+    static patchCodebooks(meta) {
         ['scales', 'sh0', 'shN'].forEach((name) => {
-            const codebook = this.meta[name]?.codebook;
+            const codebook = meta[name]?.codebook;
             if (codebook?.[0] === null) {
                 codebook[0] = codebook[1] + (codebook[1] - codebook[255]) / 255;
             }
@@ -592,17 +608,18 @@ class GSplatSogData {
 
     /**
      * Synchronous codebook preparation. Patches any null-leading codebook entries and, for V2
-     * assets, builds the codebook LUT texture. Must be called before {@link prepareGpuData}.
+     * assets, builds the codebook LUT texture unless one is supplied. Must be called before
+     * {@link prepareGpuData}.
      */
     prepareCodebook() {
         const device = this.means_l?.device;
         if (this.destroyed || !device || device._destroyed) return;
 
-        this._patchCodebooks();
+        GSplatSogData.patchCodebooks(this.meta);
 
         // V2/V3: build the codebook LUT texture
-        if (this.meta.version >= 2) {
-            this._createCodebookTexture();
+        if (this.meta.version >= 2 && !this.codebookTexture) {
+            this.codebookTexture = GSplatSogData.createCodebookTexture(device, this.meta, `sogCodebook${this.url ? `_${this.url}` : ''}`);
         }
     }
 

@@ -30,11 +30,29 @@ const inferUnitPartsForm = (parts) => {
 };
 
 /**
+ * Whether two 256-entry codebooks hold the same values. The units of a store share their table
+ * set's arrays, so the comparison is usually by reference.
+ *
+ * @param {ArrayLike<number>|null|undefined} a - A codebook.
+ * @param {ArrayLike<number>|null|undefined} b - Another codebook.
+ * @returns {boolean} True if they are equal.
+ */
+const sameCodebook = (a, b) => {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+    }
+    return true;
+};
+
+/**
  * Ref-counted GPU texture pool for plan-driven chunk-store units and shared palettes. Allows
  * in-place form upgrades to share already-uploaded unit textures (`means_l`, `means_u`, `sh0`,
  * `quats`, `scales`) and store-wide shared palettes (`sh_centroids`) across immutable
  * {@link GSplatSogResource} snapshots, destroying each texture only when its final holder
- * releases it (including deferred {@link GSplatResourceCleanup}).
+ * releases it (including deferred {@link GSplatResourceCleanup}). Units with the same codebooks
+ * share one codebook texture, held like the others only by the units using it.
  */
 class GSplatTexturePool {
     /**
@@ -48,6 +66,14 @@ class GSplatTexturePool {
      * @private
      */
     _releasedSources = new WeakSet();
+
+    /**
+     * The live shared codebook textures, by texture.
+     *
+     * @type {Map<Texture, { device: GraphicsDevice, scales: ArrayLike<number>|undefined, sh0: ArrayLike<number>|undefined, shN: ArrayLike<number>|undefined }>}
+     * @private
+     */
+    _codebooks = new Map();
 
     /**
      * Increments the reference count of a texture.
@@ -73,8 +99,32 @@ class GSplatTexturePool {
             this._refs.set(texture, next);
         } else {
             this._refs.delete(texture);
+            this._codebooks.delete(texture);
             texture.destroy?.();
         }
+    }
+
+    /**
+     * Returns the codebook texture for a unit's SOG v2+ meta, shared by every unit with the same
+     * codebooks. Not retained: the units using it retain it through their handles.
+     *
+     * @param {GraphicsDevice} device - The graphics device.
+     * @param {object} meta - Unit SOG v2+ meta.
+     * @returns {Texture} The shared codebook texture.
+     */
+    getOrCreateCodebookTexture(device, meta) {
+        GSplatSogData.patchCodebooks(meta);
+        const scales = meta.scales?.codebook;
+        const sh0 = meta.sh0?.codebook;
+        const shN = meta.shN?.codebook;
+        for (const [texture, cb] of this._codebooks) {
+            if (cb.device === device && sameCodebook(cb.scales, scales) && sameCodebook(cb.sh0, sh0) && sameCodebook(cb.shN, shN)) {
+                return texture;
+            }
+        }
+        const texture = GSplatSogData.createCodebookTexture(device, meta, 'sogCodebook_shared');
+        this._codebooks.set(texture, { device, scales, sh0, shN });
+        return texture;
     }
 
     /**
@@ -106,7 +156,9 @@ class GSplatTexturePool {
             releaseSource: () => {
                 for (let i = 0; i < held.length; i++) {
                     const t = held[i];
-                    if (!this._releasedSources.has(t)) {
+
+                    // a shared codebook outlives the unit releasing it, so it keeps its 4 KB source
+                    if (!this._releasedSources.has(t) && !this._codebooks.has(t)) {
                         this._releasedSources.add(t);
                         t.setReleaseSourceAfterUpload?.();
                     }
@@ -133,6 +185,7 @@ class GSplatTexturePool {
             texture.destroy?.();
         }
         this._refs.clear();
+        this._codebooks.clear();
     }
 }
 
@@ -162,15 +215,22 @@ const buildUnitSogData = (meta, parts, options = {}) => {
     data.sh_labels = hasSH ? parts.sh_labels : null;
     data.sh_centroids = hasSH ? parts.sh_centroids : null;
     data.shBands = hasSH ? GSplatSogData.calcBands(data.sh_centroids.width) : 0;
-    if (options.texturePool) {
-        data.textureHandle = options.texturePool.createHandle([
+    const pool = options.texturePool;
+    if (pool) {
+        const device = data.means_l.device;
+        if (meta.version >= 2 && device && !device._destroyed) {
+            data.codebookTexture = pool.getOrCreateCodebookTexture(device, meta);
+            data._ownsCodebookTexture = false;
+        }
+        data.textureHandle = pool.createHandle([
             data.means_l,
             data.means_u,
             data.sh0,
             data.quats,
             data.scales,
             data.sh_labels,
-            data.sh_centroids
+            data.sh_centroids,
+            data.codebookTexture
         ]);
     }
     data.prepareCodebook();

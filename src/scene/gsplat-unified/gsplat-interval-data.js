@@ -13,7 +13,7 @@ const INTERVAL_STRIDE = 4;
  * splat in the non-octree case), packed as 4 u32s:
  * - `workBufferBase` — first work-buffer pixel index of the run
  * - `splatCount` — number of splats in the run
- * - `boundsIndex` — index into the frustum culler's per-node bounds (for coarse sphere culling)
+ * - `boundsIndex` — index into the frustum culler's per-node (or merged run's per-file) bounds
  * - `pad` — padding to 16 bytes
  *
  * @param {GSplatWorldState} worldState - The world state to extract intervals from.
@@ -31,12 +31,12 @@ function buildGSplatIntervalData(worldState) {
 
         if (splat.intervals.length > 0) {
             // Octree: each interval has its own offset from per-node allocation
-            const nodeIndices = splat.intervalNodeIndices;
+            const boundsIndices = splat.intervalBoundsIndices ?? splat.intervalNodeIndices;
             for (let i = 0; i < splat.intervals.length; i += 2) {
                 const count = splat.intervals[i + 1] - splat.intervals[i];
                 data[writeIdx++] = splat.intervalOffsets[i / 2];
                 data[writeIdx++] = count;
-                data[writeIdx++] = splat.boundsBaseIndex + (nodeIndices.length > 0 ? nodeIndices[i / 2] : 0);
+                data[writeIdx++] = splat.boundsBaseIndex + (boundsIndices.length > 0 ? boundsIndices[i / 2] : 0);
                 data[writeIdx++] = 0;
             }
         } else {

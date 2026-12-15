@@ -60,6 +60,14 @@ class GSplatOctree {
     nodeBoundsMinMax;
 
     /**
+     * Per file, the union of its nodes' bounds, packed as {@link GSplatOctree#nodeBoundsMinMax}
+     * (zero for a file no node references). Culls a drawn interval merged from several nodes.
+     *
+     * @type {Float32Array}
+     */
+    fileBoundsMinMax;
+
+    /**
      * Number of semantic groups in a chunk-native store (0 for legacy tree manifests).
      *
      * @type {number}
@@ -362,6 +370,29 @@ class GSplatOctree {
         }
 
         this._initHierarchyCounts();
+        this._initFileBounds();
+    }
+
+    /**
+     * Fills {@link GSplatOctree#fileBoundsMinMax}.
+     *
+     * @private
+     */
+    _initFileBounds() {
+        const { nodeBoundsMinMax: nodeBounds, _fileNodes: fileNodes, _fileNodeStart: start } = this;
+        const bounds = new Float32Array(this.files.length * 6);
+        for (let f = 0; f < this.files.length; f++) {
+            for (let i = start[f]; i < start[f + 1]; i++) {
+                const b = fileNodes[i] * 6;
+                for (let a = 0; a < 3; a++) {
+                    const min = f * 6 + a;
+                    const first = i === start[f];
+                    bounds[min] = first ? nodeBounds[b + a] : Math.min(bounds[min], nodeBounds[b + a]);
+                    bounds[min + 3] = first ? nodeBounds[b + a + 3] : Math.max(bounds[min + 3], nodeBounds[b + a + 3]);
+                }
+            }
+        }
+        this.fileBoundsMinMax = bounds;
     }
 
     /**

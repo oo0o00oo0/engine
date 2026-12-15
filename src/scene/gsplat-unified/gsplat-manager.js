@@ -38,6 +38,40 @@ const cameraDirection = new Vec3();
 const translation = new Vec3();
 const splatAxis = new Vec3();
 const invModelMat = new Mat4();
+const transformedPosition = new Vec3();
+const nodeTransformIdx = new Map();
+
+/**
+ * The camera, in a splat node's space, as the sort worker reads it.
+ *
+ * @param {GraphNode} node - The node the splats are placed by.
+ * @param {boolean} radialSort - Whether the sort is radial.
+ * @returns {object} The node's sort transform.
+ */
+const nodeSortTransform = (node, radialSort) => {
+    const modelMat = node.getWorldTransform();
+    invModelMat.copy(modelMat).invert();
+
+    // the radial path multiplies local-space distances by this to get world units; the
+    // linear path has the scale folded into the per-axis weights below, so it needs none
+    const scale = radialSort ? modelMat.getX(splatAxis).length() : 1;
+
+    // camera direction in splat's rotated space, used by the linear path: each local axis
+    // is weighted by the model matrix's own basis vector, which is exact for any affine
+    // transform (normalizing the inverse-transformed direction only cancels a uniform scale)
+    const dx = modelMat.getX(splatAxis).dot(cameraDirection);
+    const dy = modelMat.getY(splatAxis).dot(cameraDirection);
+    const dz = modelMat.getZ(splatAxis).dot(cameraDirection);
+
+    // camera position in splat's local space (for circular sorting)
+    invModelMat.transformPoint(cameraPosition, transformedPosition);
+
+    // world-space offset
+    modelMat.getTranslation(translation);
+    const offset = translation.sub(cameraPosition).dot(cameraDirection);
+
+    return { dx, dy, dz, px: transformedPosition.x, py: transformedPosition.y, pz: transformedPosition.z, offset, scale };
+};
 
 /**
  * GSplatManager manages the rendering of splats using a work buffer, where all active splats are
@@ -1039,47 +1073,39 @@ class GSplatManager {
 
         const radialSort = this.gsplat.radialSorting;
 
-        const sorterRequest = [];
-        lastState.splats.forEach((splat) => {
-            const modelMat = splat.node.getWorldTransform();
-            invModelMat.copy(modelMat).invert();
+        // every unit of a store shares one node, so its transform is computed once per node; the
+        // AABBs are doubles so their bounds stay exact and no splat falls outside the key range
+        const splats = lastState.splats;
+        const nodeTransforms = [];
+        const aabbs = new Float64Array(splats.length * 6);
+        const nodeIndices = new Uint32Array(splats.length);
+        let lastNode = null;
+        let lastTransformIdx = 0;
+        for (let i = 0; i < splats.length; i++) {
+            const splat = splats[i];
+            if (splat.node !== lastNode) {
+                lastNode = splat.node;
+                lastTransformIdx = nodeTransformIdx.get(lastNode) ?? nodeTransforms.length;
+                if (lastTransformIdx === nodeTransforms.length) {
+                    nodeTransformIdx.set(lastNode, lastTransformIdx);
+                    nodeTransforms.push(nodeSortTransform(lastNode, radialSort));
+                }
+            }
+            nodeIndices[i] = lastTransformIdx;
 
-            // the radial path multiplies local-space distances by this to get world units; the
-            // linear path has the scale folded into the per-axis weights below, so it needs none
-            const scale = radialSort ? modelMat.getX(splatAxis).length() : 1;
+            const { center, halfExtents } = splat.aabb;
+            const base = i * 6;
+            aabbs[base] = center.x - halfExtents.x;
+            aabbs[base + 1] = center.y - halfExtents.y;
+            aabbs[base + 2] = center.z - halfExtents.z;
+            aabbs[base + 3] = center.x + halfExtents.x;
+            aabbs[base + 4] = center.y + halfExtents.y;
+            aabbs[base + 5] = center.z + halfExtents.z;
+        }
+        nodeTransformIdx.clear();
 
-            // camera direction in splat's rotated space, used by the linear path: each local axis
-            // is weighted by the model matrix's own basis vector, which is exact for any affine
-            // transform (normalizing the inverse-transformed direction only cancels a uniform scale)
-            const transformedDirection = new Vec3(
-                modelMat.getX(splatAxis).dot(cameraDirection),
-                modelMat.getY(splatAxis).dot(cameraDirection),
-                modelMat.getZ(splatAxis).dot(cameraDirection)
-            );
-
-            // camera position in splat's local space (for circular sorting)
-            const transformedPosition = invModelMat.transformPoint(cameraPosition);
-
-            // world-space offset
-            modelMat.getTranslation(translation);
-            const offset = translation.sub(cameraPosition).dot(cameraDirection);
-
-
-            // sorter parameters
-            const aabbMin = splat.aabb.getMin();
-            const aabbMax = splat.aabb.getMax();
-
-            sorterRequest.push({
-                transformedDirection,
-                transformedPosition,
-                offset,
-                scale,
-                aabbMin: [aabbMin.x, aabbMin.y, aabbMin.z],
-                aabbMax: [aabbMax.x, aabbMax.y, aabbMax.z]
-            });
-        });
-
-        return this.cpuSorter.setSortParams(sorterRequest, radialSort, cameraNode.camera.nearClip, this._logDepthKeys());
+        const sortParams = { nodeTransforms, aabbs, nodeIndices: nodeTransforms.length > 1 ? nodeIndices : null };
+        return this.cpuSorter.setSortParams(sortParams, radialSort, cameraNode.camera.nearClip, this._logDepthKeys());
     }
 }
 

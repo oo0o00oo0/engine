@@ -18,6 +18,7 @@ import {
 } from '../../../src/scene/gsplat-unified/constants.js';
 import { GSplatBudgetBalancer } from '../../../src/scene/gsplat-unified/gsplat-budget-balancer.js';
 import { GSplatInfo } from '../../../src/scene/gsplat-unified/gsplat-info.js';
+import { buildGSplatIntervalData } from '../../../src/scene/gsplat-unified/gsplat-interval-data.js';
 import { GSplatOctreeInstance } from '../../../src/scene/gsplat-unified/gsplat-octree-instance.js';
 import { GSplatOctree } from '../../../src/scene/gsplat-unified/gsplat-octree.js';
 import { GSplatOctreeResource } from '../../../src/scene/gsplat-unified/gsplat-octree.resource.js';
@@ -33,7 +34,7 @@ import { GSplatWorld } from '../../../src/scene/gsplat-unified/gsplat-world.js';
 
 const WFCN_MAGIC = 0x4e434657;
 
-// Builds a valid synthetic WFCN v1 or v2 index.bin + tables.bin pair.
+// Builds a synthetic WFCN index.bin + tables.bin pair (valid at version 2).
 const buildSyntheticStore = ({ version = 2, components = 7, groupsSpec, unitsSpec }) => {
     const levels = groupsSpec[0].levels.length;
     const groups = groupsSpec.length;
@@ -123,8 +124,8 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
         device.destroy();
     });
 
-    describe('WFCN binary index.bin (v1 & v2) and tables.bin', function () {
-        it('parses WFCN v1 (6 components) and v2 (7 components with identity) identically into flat octree arrays', function () {
+    describe('WFCN binary index.bin (v2) and tables.bin', function () {
+        it('parses WFCN v2 with 6 components and with 7 (identity) identically into flat octree arrays', function () {
             const groupsSpec = [
                 { id: 10, chunk: 10, bounds: [0, 0, 0, 1, 1, 1], levels: [[2, 0, 100], [1, 0, 40], [0, 0, 10]] },
                 { id: 100000, chunk: -1, bounds: [1, 0, 0, 2, 1, 1], levels: [[3, 0, 80], [1, 40, 30], [0, 10, 8]] }
@@ -136,11 +137,11 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
                 { level: 0, rows: 80 }
             ];
 
-            for (const [version, components] of [[1, 6], [2, 7]]) {
-                const { indexBuf, tablesBuf } = buildSyntheticStore({ version, components, groupsSpec, unitsSpec });
+            for (const components of [6, 7]) {
+                const { indexBuf, tablesBuf } = buildSyntheticStore({ version: 2, components, groupsSpec, unitsSpec });
                 const parsed = readChunkStore(indexBuf, tablesBuf);
 
-                expect(parsed.store.version).to.equal(version);
+                expect(parsed.store.version).to.equal(2);
                 expect(parsed.store.components).to.equal(components);
                 expect(parsed.store.levels).to.equal(3);
                 expect(parsed.store.groups).to.equal(2);
@@ -186,6 +187,11 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
             new DataView(badVer).setUint32(4, 99, true);
             expect(() => readChunkStore(badVer, tablesBuf)).to.throw(/unsupported chunk-native index version/);
 
+            // v1 (component-major) is retired: no store of that shape is published any more
+            const v1 = indexBuf.slice(0);
+            new DataView(v1).setUint32(4, 1, true);
+            expect(() => readChunkStore(v1, tablesBuf)).to.throw(/unsupported chunk-native index version: 1/);
+
             expect(() => readChunkStore(indexBuf.slice(0, indexBuf.byteLength - 4), tablesBuf)).to.throw(/size mismatch/);
             expect(() => readChunkStore(indexBuf, tablesBuf.slice(0, 16))).to.throw(/tables size mismatch/);
         });
@@ -210,7 +216,7 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
         });
     });
 
-    describe('c1 flat-array bounds and c4 order upload optimization', function () {
+    describe('c1 flat-array bounds and order upload', function () {
         it('computes identical bounding spheres from flat nodeBoundsMinMax in GSplatInfo', function () {
             const octree = new GSplatOctree('/scene/lod-meta.json', {
                 lodLevels: 1,
@@ -235,6 +241,7 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
             const info = new GSplatInfo(device, fakeRes, filePlacement, inst);
             expect(info.numBoundsEntries).to.equal(1);
             expect(info.intervalAllocIds).to.deep.equal([inst.nodeAllocId[0]]);
+            expect(info.intervalBoundsIndices).to.equal(null);
 
             const spheres = new Float32Array(4);
             info.writeBoundsSpheres(spheres, 0);
@@ -248,54 +255,40 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
             octree.destroy();
         });
 
-        it('uses writeRegion for partial WebGL order uploads after initial storage allocation and resets on resize', function () {
-            const wb = Object.create(GSplatWorkBuffer.prototype);
-            const fullUploads = [];
-            const regionWrites = [];
-            let currentSize = 8;
-            wb.device = { isWebGPU: false };
-            wb.streams = {
-                textureDimensions: {
-                    get x() {
-                        return currentSize;
-                    }
-                },
-                resize() {}
+        it('uploads the whole WebGL order texture every time, and only the counted WebGPU order entries', function () {
+            const uploads = [];
+            const makeWorkBuffer = (isWebGPU) => {
+                const wb = Object.create(GSplatWorkBuffer.prototype);
+                wb.device = { isWebGPU };
+                wb.streams = { textureDimensions: { x: 8 } };
+                wb.uploadStream = {
+                    upload: (data, target, offset, length) => uploads.push({ data, target, offset, length })
+                };
+                wb.orderTexture = {
+                    writeRegion: () => expect.fail('the WebGL order upload never writes a region')
+                };
+                wb.orderBuffer = { byteSize: 8 * 8 * 4 };
+                return wb;
             };
-            wb._orderStorageSize = 0;
-            wb.renderTarget = { resize() {} };
-            wb.colorRenderTarget = { resize() {} };
-            wb.uploadStream = {
-                upload(data, target, offset, len) {
-                    fullUploads.push({ len });
-                }
-            };
-            wb.orderTexture = {
-                writeRegion(x, y, w, h, data) {
-                    regionWrites.push({ x, y, w, h, len: data.length });
-                    return true;
-                },
-                resize(w) {
-                    currentSize = w;
-                }
-            };
-
             const order = new Uint32Array(64);
-            // First call allocates full storage (64 texels).
-            wb.setOrderData(order, 10);
-            expect(fullUploads).to.have.lengthOf(1);
-            expect(regionWrites).to.have.lengthOf(0);
 
-            // Second call writes only ceil(10 / 8) = 2 rows = 16 texels via writeRegion.
-            wb.setOrderData(order, 10);
-            expect(fullUploads).to.have.lengthOf(1);
-            expect(regionWrites).to.deep.equal([{ x: 0, y: 0, w: 8, h: 2, len: 16 }]);
+            // texImage2D of the whole texture, also once its storage exists
+            const webgl = makeWorkBuffer(false);
+            webgl.setOrderData(order, 10);
+            webgl.setOrderData(order, 10);
+            expect(uploads).to.deep.equal([
+                { data: order, target: webgl.orderTexture, offset: 0, length: 64 },
+                { data: order, target: webgl.orderTexture, offset: 0, length: 64 }
+            ]);
 
-            // Resize resets _orderStorageSize so next call allocates the new size cleanly.
-            wb.resize(16);
-            wb.setOrderData(new Uint32Array(256), 20);
-            expect(fullUploads).to.have.lengthOf(2);
-            expect(fullUploads[1].len).to.equal(256);
+            uploads.length = 0;
+            const webgpu = makeWorkBuffer(true);
+            webgpu.setOrderData(order, 10);
+            webgpu.setOrderData(order, 0);
+            expect(uploads).to.deep.equal([
+                { data: order, target: webgpu.orderBuffer, offset: 0, length: 10 },
+                { data: order, target: webgpu.orderBuffer, offset: 0, length: 64 }
+            ]);
         });
 
         it('sets GSplatInfo#movedLastUpdate false on non-transform dirty re-copy', function () {
@@ -795,6 +788,202 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
             const octree = new GSplatOctree('/store/store.json', parsed.data);
             expect(octree.files[0].lodLevel).to.equal(1);
             octree.destroy();
+        });
+
+        describe('contiguous interval coalescing', function () {
+            // 1 level, 5 groups. Unit 0 packs its groups in Hilbert order, not group order:
+            //   g1 [0, 10), g2 [10, 30), g0 [30, 40), gap, g3 [50, 55); unit 1 holds g4 [0, 8).
+            // With one level, node n is group n.
+            const makeHilbertStore = () => {
+                const { indexBuf, tablesBuf } = buildSyntheticStore({
+                    groupsSpec: [
+                        { id: 0, chunk: 0, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 30, 10]] },
+                        { id: 1, chunk: 1, bounds: [1, 0, 0, 2, 1, 1], levels: [[0, 0, 10]] },
+                        { id: 2, chunk: 2, bounds: [2, 0, 0, 3, 1, 1], levels: [[0, 10, 20]] },
+                        { id: 3, chunk: 3, bounds: [3, 0, 0, 4, 2, 1], levels: [[0, 50, 5]] },
+                        { id: 4, chunk: 4, bounds: [10, 10, 10, 11, 11, 11], levels: [[1, 0, 8]] }
+                    ],
+                    unitsSpec: [{ level: 0, rows: 55 }, { level: 0, rows: 8 }]
+                });
+                const parsed = readChunkStore(indexBuf, tablesBuf);
+                const resource = new GSplatOctreeResource('/store/index.bin', parsed.data, null);
+                const { octree } = resource;
+                const pool = new GSplatTexturePool();
+                for (const u of [0, 1]) {
+                    octree.registerUnitResource(u, makeUnitRes(parsed, pool, u, GSPLAT_FORM_POINTS).resource, GSPLAT_FORM_POINTS);
+                }
+                const inst = new GSplatOctreeInstance(device, octree, new GSplatPlacement(resource, new GraphNode('store'), 0));
+                const plan = (targets, form = GSPLAT_FORM_FULL) => {
+                    inst.setChunkPlan({
+                        targetLevel: Int8Array.from(targets),
+                        form: Uint8Array.from(targets, t => (t < 0 ? GSPLAT_FORM_NONE : form))
+                    });
+                    inst.update();
+                    inst.applyLodChanges({});
+                };
+                const infoOf = (fileIndex) => {
+                    const placement = inst.filePlacements[fileIndex];
+                    return new GSplatInfo(device, placement.resource, placement, inst);
+                };
+                const teardown = () => {
+                    inst.destroy();
+                    resource.destroy();
+                    pool.destroy();
+                };
+                return { parsed, octree, inst, pool, plan, infoOf, teardown };
+            };
+
+            it('merges a unit\'s contiguous nodes in offset order, split at gaps, culled by the file\'s bounds', function () {
+                const { octree, inst, plan, infoOf, teardown } = makeHilbertStore();
+                plan([0, 0, 0, 0, 0]);
+
+                const info = infoOf(0);
+                expect(info.intervals).to.deep.equal([0, 40, 50, 55]);
+                expect(info.intervalNodeIndices).to.deep.equal([1, 3]);
+                expect(info.intervalAllocIds).to.deep.equal([inst.nodeAllocId[1], inst.nodeAllocId[3]]);
+                // a merged run is culled by its file's sphere, a lone node by its own
+                expect(info.intervalBoundsIndices).to.deep.equal([octree.nodeCount + 0, 3]);
+                expect(info.activeSplats).to.equal(45);
+                expect(info.numBoundsEntries).to.equal(octree.nodeCount + 2);
+
+                expect(Array.from(octree.fileBoundsMinMax)).to.deep.equal([0, 0, 0, 4, 2, 1, 10, 10, 10, 11, 11, 11]);
+                const spheres = new Float32Array(info.numBoundsEntries * 4);
+                info.writeBoundsSpheres(spheres, 0);
+                expect(Array.from(spheres.subarray(0, 4))).to.deep.equal([0.5, 0.5, 0.5, Math.fround(Math.sqrt(0.75))]);
+                expect(Array.from(spheres.subarray(20, 24))).to.deep.equal([2, 1, 0.5, Math.fround(Math.sqrt(5.25))]);
+                expect(Array.from(spheres.subarray(24, 28))).to.deep.equal([10.5, 10.5, 10.5, Math.fround(Math.sqrt(0.75))]);
+
+                // the GPU intervals carry each run's bounds index
+                const intervalData = buildGSplatIntervalData({ splats: [info], totalIntervals: 2 });
+                expect(intervalData[2]).to.equal(info.boundsBaseIndex + octree.nodeCount);
+                expect(intervalData[6]).to.equal(info.boundsBaseIndex + 3);
+
+                // per node state stays per node
+                expect(Array.from(inst.nodeLod)).to.deep.equal([0, 0, 0, 0, 0]);
+                expect(inst.filePlacements[0].intervals.size).to.equal(4);
+
+                info.destroy();
+                teardown();
+            });
+
+            it('keeps a run\'s allocation while its unit is unchanged, resized from its end, and renews it on upgrade', function () {
+                const { parsed, inst, pool, plan, infoOf, teardown } = makeHilbertStore();
+                plan([0, 0, 0, 0, 0]);
+                const before = infoOf(0);
+                const allocIds = before.intervalAllocIds.slice();
+
+                // a change to another unit leaves this one's runs as they are
+                plan([0, 0, 0, 0, -1]);
+                const unchanged = infoOf(0);
+                expect(unchanged.intervalAllocIds).to.deep.equal(allocIds);
+
+                // the info is a snapshot: destroying it or re-planning leaves the others intact
+                before.destroy();
+                plan([0, 0, -1, 0, -1]);
+                expect(unchanged.intervals).to.deep.equal([0, 40, 50, 55]);
+                const resized = infoOf(0);
+                expect(resized.intervals).to.deep.equal([0, 10, 30, 40, 50, 55]);
+                expect(resized.intervalAllocIds).to.deep.equal([allocIds[0], inst.nodeAllocId[0], allocIds[1]]);
+                expect(resized.intervalBoundsIndices).to.deep.equal([1, 0, 3]);
+
+                // an upgrade to the planned form swaps the unit's resource: every run copies again
+                inst.octree.upgradeUnitResourceParts(0, device, parsed.unitMeta(0), {
+                    sh0: makeRgbaTex(device, 4, 4, 'u0_sh0_up'),
+                    quats: makeRgbaTex(device, 4, 4, 'u0_q_up'),
+                    scales: makeRgbaTex(device, 4, 4, 'u0_s_up'),
+                    sh_labels: makeRgbaTex(device, 4, 4, 'u0_shl_up'),
+                    sh_centroids: pool.retain(makeRgbaTex(device, 960, 4, 'palette'))
+                }, GSPLAT_FORM_FULL, { texturePool: pool });
+                inst.update();
+                inst.applyLodChanges({});
+                const upgraded = infoOf(0);
+                expect(upgraded.intervals).to.deep.equal(resized.intervals);
+                expect(upgraded.intervalAllocIds).to.deep.equal([inst.nodeAllocId[1], inst.nodeAllocId[0], inst.nodeAllocId[3]]);
+                expect(upgraded.intervalAllocIds).to.not.include.members(resized.intervalAllocIds);
+
+                // so does a lower planned form, rendered from the same resource
+                plan([0, 0, -1, 0, -1], GSPLAT_FORM_NO_SH);
+                const descended = infoOf(0);
+                expect(descended.intervalAllocIds).to.deep.equal([inst.nodeAllocId[1], inst.nodeAllocId[0], inst.nodeAllocId[3]]);
+                expect(descended.intervalAllocIds).to.not.include.members(upgraded.intervalAllocIds);
+
+                // without a plan, every node keeps its own interval, in insertion order
+                inst.setChunkPlan(null);
+                const legacy = infoOf(0);
+                expect(legacy.intervals).to.deep.equal([30, 40, 0, 10, 50, 55]);
+                expect(legacy.intervalNodeIndices).to.deep.equal([0, 1, 3]);
+                expect(legacy.intervalBoundsIndices).to.equal(null);
+                expect(legacy.numBoundsEntries).to.equal(inst.octree.nodeCount);
+
+                teardown();
+            });
+        });
+
+        describe('shared codebook texture', function () {
+            it('shares one codebook texture between units and form upgrades, destroying it with its last unit', function () {
+                const { parsed, resource, octree } = makeTwoGroupStore();
+                const pool = new GSplatTexturePool();
+                const u0 = makeUnitRes(parsed, pool, 0, GSPLAT_FORM_POINTS);
+                const u1 = makeUnitRes(parsed, pool, 1, GSPLAT_FORM_POINTS);
+                const codebook = u0.resource.gsplatData.codebookTexture;
+                expect(codebook).to.not.equal(null);
+                expect(u1.resource.gsplatData.codebookTexture).to.equal(codebook);
+                expect(u1.resource.streams.textures.get('sogCodebook')).to.equal(codebook);
+                expect(pool.getRefCount(codebook)).to.equal(2);
+
+                // only a unit's own sources are released after upload, never the shared codebook's
+                let codebookSourceReleases = 0;
+                codebook.setReleaseSourceAfterUpload = () => codebookSourceReleases++;
+                u0.resource.releaseTextureSources();
+                expect(codebookSourceReleases).to.equal(0);
+                expect(u0.resource.gsplatData.means_l.releaseSourceAfterUpload).to.equal(true);
+
+                // an upgraded unit keeps the codebook, and its replaced snapshot releases its hold
+                octree.registerUnitResource(0, u0.resource, GSPLAT_FORM_POINTS);
+                const upgraded = octree.upgradeUnitResourceParts(0, device, parsed.unitMeta(0), {
+                    sh0: makeRgbaTex(device, 4, 4, 'u0_sh0_up')
+                }, GSPLAT_FORM_POINTS_COLOR, { texturePool: pool });
+                expect(upgraded.resource.gsplatData.codebookTexture).to.equal(codebook);
+                expect(pool.getRefCount(codebook)).to.equal(2);
+
+                // a destroyed unit leaves the codebook its sibling draws with
+                u1.resource.destroy();
+                expect(pool.getRefCount(codebook)).to.equal(1);
+                expect(codebook.device).to.equal(device);
+
+                // the last unit destroys it, and the next unit gets a new one
+                expect(octree.releaseUnitResource(0, true)).to.equal(true);
+                expect(pool.getRefCount(codebook)).to.equal(0);
+                expect(codebook.device).to.equal(null);
+                const u2 = makeUnitRes(parsed, pool, 2, GSPLAT_FORM_POINTS);
+                expect(u2.resource.gsplatData.codebookTexture).to.not.equal(codebook);
+                expect(pool.getRefCount(u2.resource.gsplatData.codebookTexture)).to.equal(1);
+
+                u2.resource.destroy();
+                resource.destroy();
+            });
+
+            it('gives a unit upgraded from an unpooled one the shared codebook, destroying the unpooled one\'s', function () {
+                const { parsed, octree } = makeTwoGroupStore();
+                const initial = createChunkStoreUnitResource(device, parsed.unitMeta(0), {
+                    means_l: makeRgbaTex(device, 4, 4, 'unpooled_ml'),
+                    means_u: makeRgbaTex(device, 4, 4, 'unpooled_mu')
+                });
+                const ownCodebook = initial.resource.gsplatData.codebookTexture;
+                octree.registerUnitResource(0, initial.resource, initial.form);
+
+                const upgraded = octree.upgradeUnitResourceParts(0, device, parsed.unitMeta(0), {
+                    sh0: makeRgbaTex(device, 4, 4, 'unpooled_sh0')
+                });
+                const sharedCodebook = upgraded.resource.gsplatData.codebookTexture;
+                expect(sharedCodebook).to.not.equal(ownCodebook);
+                expect(ownCodebook.device).to.equal(null);
+                expect(sharedCodebook.device).to.equal(device);
+
+                expect(octree.releaseUnitResource(0, true)).to.equal(true);
+                expect(sharedCodebook.device).to.equal(null);
+                octree.destroy();
+            });
         });
     });
 });

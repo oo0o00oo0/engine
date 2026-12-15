@@ -156,9 +156,6 @@ class GSplatWorkBuffer {
     /** @type {Texture|undefined} */
     orderTexture;
 
-    /** The size the order texture's storage was last written whole at; 0 when it has none. */
-    _orderStorageSize = 0;
-
     /** @type {StorageBuffer|undefined} */
     orderBuffer;
 
@@ -396,17 +393,6 @@ class GSplatWorkBuffer {
 
     setOrderData(data, count) {
         const size = this.textureSize;
-
-        // WebGL: the shader reads no order texel at or past the count, so once the texture has
-        // its storage only the rows that hold the order are written
-        if (!this.device.isWebGPU && count > 0 && this._orderStorageSize === size) {
-            const rows = Math.min(size, Math.ceil(count / size));
-            if (this.orderTexture.writeRegion(0, 0, size, rows, data.subarray(0, rows * size))) {
-                return;
-            }
-        }
-        this._orderStorageSize = size;
-
         if (this.device.isWebGPU) {
             Debug.assert(data.length <= size * size);
 
@@ -439,7 +425,6 @@ class GSplatWorkBuffer {
         // the WebGPU order buffer grows on upload, in setOrderData
         if (!this.device.isWebGPU) {
             this.orderTexture.resize(textureSize, textureSize);
-            this._orderStorageSize = 0;
         }
     }
 

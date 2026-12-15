@@ -35,9 +35,9 @@ const toDataView = (input) => {
 };
 
 /**
- * Reads a chunk-native store's binary index (`index.bin`, `WFCN` v1 component-major or v2
- * unit-blob, `components = 6 | 7`) and `tables.bin` into flat octree node arrays, unit metadata,
- * and per-unit SOG v2 meta builders.
+ * Reads a chunk-native store's binary index (`index.bin`, `WFCN` v2 unit-blob,
+ * `components = 6 | 7`) and `tables.bin` into flat octree node arrays, unit metadata, and
+ * per-unit SOG v2 meta builders.
  *
  * Each group is a chain of `levels` nodes with its coarsest level on top, so node
  * `(levels - 1 - level) * groups + group` holds that level of that group, breadth first.
@@ -52,7 +52,7 @@ const readChunkStore = (index, tables) => {
         throw new Error('not a chunk-native index');
     }
     const version = v.getUint32(4, true);
-    if (version !== 1 && version !== 2) {
+    if (version !== 2) {
         throw new Error(`unsupported chunk-native index version: ${version}`);
     }
     const levels = v.getUint32(8, true);

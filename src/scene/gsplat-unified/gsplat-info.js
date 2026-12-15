@@ -28,6 +28,28 @@ const _fullRangeInterval = [0, 0];
 
 
 /**
+ * Writes a bounding sphere per packed `[minX, minY, minZ, maxX, maxY, maxZ]` box.
+ *
+ * @param {Float32Array} bounds - The packed boxes.
+ * @param {number} count - The number of boxes.
+ * @param {Float32Array} data - The sphere data array.
+ * @param {number} offset - The float offset to start writing at.
+ * @returns {number} The float offset after the last sphere.
+ */
+const writeSpheres = (bounds, count, data, offset) => {
+    for (let i = 0, b = 0; i < count; i++, b += 6) {
+        const hx = 0.5 * (bounds[b + 3] - bounds[b]);
+        const hy = 0.5 * (bounds[b + 4] - bounds[b + 1]);
+        const hz = 0.5 * (bounds[b + 5] - bounds[b + 2]);
+        data[offset++] = bounds[b] + hx;
+        data[offset++] = bounds[b + 1] + hy;
+        data[offset++] = bounds[b + 2] + hz;
+        data[offset++] = Math.sqrt(hx * hx + hy * hy + hz * hz);
+    }
+    return offset;
+};
+
+/**
  * Represents a snapshot of gsplat state for rendering. This class captures all necessary data
  * at a point in time and should not hold references back to the source placement. All required
  * data should be copied or referenced, allowing placement to be modified without affecting the
@@ -120,6 +142,15 @@ class GSplatInfo {
      * @type {number[]}
      */
     intervalNodeIndices = [];
+
+    /**
+     * Per-interval indices into this splat's bounds entries, for intervals merged from several
+     * nodes of a planned store's unit (see {@link GSplatOctreeInstance#getCoalescedIntervals}).
+     * Null when each interval's bounds are its node's ({@link intervalNodeIndices}).
+     *
+     * @type {number[]|null}
+     */
+    intervalBoundsIndices = null;
 
     /** @type {Mat4} */
     previousWorldTransform = new Mat4();
@@ -321,6 +352,20 @@ class GSplatInfo {
         this.intervalNodeIndices.length = 0;
         this.activeSplats = resource.numSplats;
 
+        // A planned store's unit draws each run of contiguous nodes as one interval. Copied, as
+        // this info is a snapshot and the instance replaces its runs as the plan changes
+        const inst = this.octreeInstance;
+        if (inst?.hasChunkPlan && intervals.size > 0) {
+            const runs = inst.getCoalescedIntervals(this.fileIndex, intervals);
+            this.intervals = runs.intervals.slice();
+            this.intervalAllocIds = runs.allocIds.slice();
+            this.intervalNodeIndices = runs.nodeIndices.slice();
+            this.intervalBoundsIndices = runs.boundsIndices.slice();
+            this.activeSplats = runs.totalSplats;
+            this.numBoundsEntries = inst.octree.nodeCount + inst.octree.files.length;
+            return;
+        }
+
         // If placement has intervals defined
         if (intervals.size > 0) {
 
@@ -510,7 +555,8 @@ class GSplatInfo {
     /**
      * Writes bounding sphere data for this GSplatInfo into a shared Float32Array.
      * For octree resources, writes spheres for ALL nodes (indexed by nodeIndex) to keep
-     * boundsBaseIndex stable across LOD changes.
+     * boundsBaseIndex stable across LOD changes, followed by one per file when its intervals
+     * merge nodes.
      * For non-octree resources, computes a single sphere from the resource AABB.
      *
      * @param {Float32Array} data - The shared bounds sphere data array.
@@ -518,15 +564,10 @@ class GSplatInfo {
      */
     writeBoundsSpheres(data, offset) {
         if (this.octreeInstance) {
-            const { nodeCount, nodeBoundsMinMax: bf } = this.octreeInstance.octree;
-            for (let i = 0, b = 0; i < nodeCount; i++, b += 6) {
-                const hx = 0.5 * (bf[b + 3] - bf[b]);
-                const hy = 0.5 * (bf[b + 4] - bf[b + 1]);
-                const hz = 0.5 * (bf[b + 5] - bf[b + 2]);
-                data[offset++] = bf[b] + hx;
-                data[offset++] = bf[b + 1] + hy;
-                data[offset++] = bf[b + 2] + hz;
-                data[offset++] = Math.sqrt(hx * hx + hy * hy + hz * hz);
+            const { nodeCount, nodeBoundsMinMax, fileBoundsMinMax, files } = this.octreeInstance.octree;
+            offset = writeSpheres(nodeBoundsMinMax, nodeCount, data, offset);
+            if (this.numBoundsEntries > nodeCount) {
+                writeSpheres(fileBoundsMinMax, files.length, data, offset);
             }
         } else {
             // Non-octree: single sphere from resource AABB

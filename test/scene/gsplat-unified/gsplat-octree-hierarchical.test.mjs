@@ -122,6 +122,7 @@ const makeInstance = (loaded = new Set()) => {
         nodeAllocId: new Uint32Array(octree.nodeCount),
         _chunkPlan: null,
         filePlacements: new Array(octree.files.length).fill(null),
+        _coalescedRuns: new Array(octree.files.length).fill(null),
         activePlacements: new Set(),
         pending: new Set(),
         removedCandidates: new Set(),

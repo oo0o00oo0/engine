@@ -1,6 +1,7 @@
 import { expect } from 'chai';
 
 import { Vec3 } from '../../../src/core/math/vec3.js';
+import { BoundingBox } from '../../../src/core/shape/bounding-box.js';
 import { PROJECTION_ORTHOGRAPHIC, PROJECTION_PERSPECTIVE } from '../../../src/scene/constants.js';
 import { GraphNode } from '../../../src/scene/graph-node.js';
 import { GSplatManager } from '../../../src/scene/gsplat-unified/gsplat-manager.js';
@@ -92,8 +93,9 @@ describe('GSplatUnifiedSorter#setSortParams', function () {
         const sorter = Object.create(GSplatUnifiedSorter.prototype);
         sorter.posted = 0;
         sorter.worker = {
-            postMessage: () => {
+            postMessage: (message, transfer) => {
                 sorter.posted++;
+                sorter.transfer = transfer;
             }
         };
         sorter.bufferLength = 4;
@@ -115,5 +117,94 @@ describe('GSplatUnifiedSorter#setSortParams', function () {
         sorter.jobsInFlight = 0;
         expect(sorter.setSortParams([], false, 0.1, true)).to.equal(true);
         expect(sorter.posted).to.equal(2);
+    });
+
+    it('transfers the packed params\' arrays to the worker with the order', function () {
+        const sorter = makeSorter();
+        const aabbs = new Float64Array(12);
+        const nodeIndices = new Uint32Array(2);
+        sorter.setSortParams({ nodeTransforms: [{}, {}], aabbs, nodeIndices }, false, 0.1, true);
+        expect(sorter.transfer.slice(1)).to.deep.equal([aabbs.buffer, nodeIndices.buffer]);
+
+        sorter.jobsInFlight = 0;
+        const single = new Float64Array(6);
+        sorter.setSortParams({ nodeTransforms: [{}], aabbs: single, nodeIndices: null }, false, 0.1, true);
+        expect(sorter.transfer.slice(1)).to.deep.equal([single.buffer]);
+    });
+});
+
+describe('GSplatManager#sortCpu', function () {
+
+    // Sorts splats placed by the given nodes, and returns the params sent to the sorter and the
+    // number of world transforms read per node.
+    const sortCpu = (splatNodes, radialSorting) => {
+        const reads = new Map();
+        for (const node of new Set(splatNodes)) {
+            const getWorldTransform = node.getWorldTransform.bind(node);
+            node.getWorldTransform = () => {
+                reads.set(node, (reads.get(node) ?? 0) + 1);
+                return getWorldTransform();
+            };
+        }
+        const cameraNode = new GraphNode();
+        cameraNode.camera = { projection: PROJECTION_PERSPECTIVE, nearClip: 0.1 };
+        cameraNode.setPosition(1, 2, 3);
+        cameraNode.setEulerAngles(10, 20, 0);
+
+        let sent = null;
+        const manager = Object.create(GSplatManager.prototype);
+        manager.gsplat = { radialSorting, fisheye: 0 };
+        manager.cameraNode = cameraNode;
+        manager.cpuSorter = {
+            setSortParams: (...args) => {
+                sent = args;
+                return true;
+            }
+        };
+        const splats = splatNodes.map((node, i) => ({ node, aabb: new BoundingBox(new Vec3(i, 0.1, -0.3), new Vec3(0.7, 1 / 3, 2)) }));
+        expect(manager.sortCpu({ splats })).to.equal(true);
+        return { params: sent[0], reads, splats, cameraNode };
+    };
+
+    const makeNode = (x) => {
+        const node = new GraphNode();
+        node.setPosition(x, 0, -4);
+        node.setEulerAngles(0, 30 * x, 0);
+        node.setLocalScale(2, 2, 2);
+        return node;
+    };
+
+    it('reads each node\'s transform once and packs the AABBs as exact doubles', function () {
+        const node = makeNode(1);
+        const { params, reads, splats, cameraNode } = sortCpu([node, node, node], true);
+
+        expect(reads.get(node)).to.equal(1);
+        expect(params.nodeIndices).to.equal(null);
+        expect(params.nodeTransforms).to.have.lengthOf(1);
+        const model = node.getWorldTransform();
+        const camera = model.clone().invert().transformPoint(cameraNode.getPosition());
+        const scale = model.getX(new Vec3()).length();
+        expect(params.nodeTransforms[0]).to.include({ px: camera.x, py: camera.y, pz: camera.z, scale });
+
+        expect(params.aabbs).to.be.an.instanceOf(Float64Array);
+        expect(Array.from(params.aabbs)).to.deep.equal(splats.flatMap(({ aabb }) => {
+            const min = aabb.getMin();
+            const max = aabb.getMax();
+            return [min.x, min.y, min.z, max.x, max.y, max.z];
+        }));
+    });
+
+    it('indexes the transforms of splats placed by several nodes', function () {
+        const a = makeNode(1);
+        const b = makeNode(2);
+        const { params, reads } = sortCpu([a, b, a, b, b], false);
+
+        expect(reads.get(a)).to.equal(1);
+        expect(reads.get(b)).to.equal(1);
+        expect(params.nodeTransforms).to.have.lengthOf(2);
+        expect(params.nodeIndices).to.deep.equal(Uint32Array.of(0, 1, 0, 1, 1));
+
+        // the next sort reads them again
+        expect(sortCpu([a], false).params.nodeTransforms).to.have.lengthOf(1);
     });
 });

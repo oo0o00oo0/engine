@@ -56,14 +56,16 @@ function UnifiedSortWorker(myself) {
     // The indexMap (built on intervals) provides the work-buffer pixel mapping.
     const evaluateSortKeysCommon = (sortParams, minDist, range, distances, countBuffer, centersData, processSplatFn) => {
         const { ids, intervals } = centersData;
+        const { nodeTransforms, aabbs, nodeIndices } = sortParams;
 
         // pre-calculate inverse bin range
         const invBinRange = numBins / range;
         let compactIdx = 0;
 
         // loop over all the splat placements
-        for (let paramIdx = 0; paramIdx < sortParams.length; paramIdx++) {
-            const params = sortParams[paramIdx];
+        const count = aabbs.length / 6;
+        for (let paramIdx = 0; paramIdx < count; paramIdx++) {
+            const params = nodeTransforms[nodeIndices ? nodeIndices[paramIdx] : 0];
 
             // source centers
             const id = ids[paramIdx];
@@ -91,10 +93,7 @@ function UnifiedSortWorker(myself) {
         evaluateSortKeysCommon(sortParams, minDist, range, distances, countBuffer, centersData,
             (centers, params, intervalStart, intervalEnd, compactIdx, invBinRange, minDist, range, distances, countBuffer) => {
                 // camera related params
-                const { transformedDirection, offset, scale } = params;
-                const dx = transformedDirection.x;
-                const dy = transformedDirection.y;
-                const dz = transformedDirection.z;
+                const { dx, dy, dz, offset, scale } = params;
 
                 // pre-calculate camera related constants
                 const sdx = dx * scale;
@@ -193,14 +192,9 @@ function UnifiedSortWorker(myself) {
 
         evaluateSortKeysCommon(sortParams, 0, maxDist, distances, countBuffer, centersData,
             (centers, params, intervalStart, intervalEnd, compactIdx) => {
-                // camera related params
-                const { transformedPosition, scale } = params;
+                // camera related params, and its position in local space
+                const { px: cx, py: cy, pz: cz, scale } = params;
                 const scaleSq = scale * scale;
-
-                // camera position in local space
-                const cx = transformedPosition.x;
-                const cy = transformedPosition.y;
-                const cz = transformedPosition.z;
 
                 // Process each center in this interval
                 for (let srcIndex = intervalStart; srcIndex < intervalEnd; srcIndex += 3) {
@@ -229,10 +223,10 @@ function UnifiedSortWorker(myself) {
         evaluateSortKeysCommon(sortParams, minDist, -minDist, distances, countBuffer, centersData,
             (centers, params, intervalStart, intervalEnd, compactIdx) => {
                 // camera related params
-                const { transformedDirection, offset, scale } = params;
-                const sdx = transformedDirection.x * scale;
-                const sdy = transformedDirection.y * scale;
-                const sdz = transformedDirection.z * scale;
+                const { dx, dy, dz, offset, scale } = params;
+                const sdx = dx * scale;
+                const sdy = dy * scale;
+                const sdz = dz * scale;
 
                 // Process each center in this interval
                 for (let srcIndex = intervalStart; srcIndex < intervalEnd; srcIndex += 3) {
@@ -269,25 +263,21 @@ function UnifiedSortWorker(myself) {
     };
 
     // compute min/max effective distance using 8-corner local AABB projection per splat
-    const computeEffectiveDistanceRangeLinear = (sortParams) => {
+    const computeEffectiveDistanceRangeLinear = ({ nodeTransforms, aabbs, nodeIndices }) => {
         let minDist = Infinity;
         let maxDist = -Infinity;
 
-        for (let paramIdx = 0; paramIdx < sortParams.length; paramIdx++) {
-            const params = sortParams[paramIdx];
-            const { transformedDirection, offset, scale, aabbMin, aabbMax } = params;
-            const dx = transformedDirection.x;
-            const dy = transformedDirection.y;
-            const dz = transformedDirection.z;
+        for (let paramIdx = 0, base = 0; base < aabbs.length; paramIdx++, base += 6) {
+            const { dx, dy, dz, offset, scale } = nodeTransforms[nodeIndices ? nodeIndices[paramIdx] : 0];
 
             // For a direction d and AABB [min,max], the min/max of dot(d, p) over the box
             // is obtained by picking min/max per component based on the sign of d
-            const pxMin = dx >= 0 ? aabbMin[0] : aabbMax[0];
-            const pyMin = dy >= 0 ? aabbMin[1] : aabbMax[1];
-            const pzMin = dz >= 0 ? aabbMin[2] : aabbMax[2];
-            const pxMax = dx >= 0 ? aabbMax[0] : aabbMin[0];
-            const pyMax = dy >= 0 ? aabbMax[1] : aabbMin[1];
-            const pzMax = dz >= 0 ? aabbMax[2] : aabbMin[2];
+            const pxMin = aabbs[dx >= 0 ? base : base + 3];
+            const pyMin = aabbs[dy >= 0 ? base + 1 : base + 4];
+            const pzMin = aabbs[dz >= 0 ? base + 2 : base + 5];
+            const pxMax = aabbs[dx >= 0 ? base + 3 : base];
+            const pyMax = aabbs[dy >= 0 ? base + 4 : base + 1];
+            const pzMax = aabbs[dz >= 0 ? base + 5 : base + 2];
 
             const dMin = pxMin * dx + pyMin * dy + pzMin * dz;
             const dMax = pxMax * dx + pyMax * dy + pzMax * dz;
@@ -311,21 +301,17 @@ function UnifiedSortWorker(myself) {
     };
 
     // compute min/max radial distance from camera to AABB corners (for radial sort)
-    const computeEffectiveDistanceRangeRadial = (sortParams) => {
+    const computeEffectiveDistanceRangeRadial = ({ nodeTransforms, aabbs, nodeIndices }) => {
         let maxDist = -Infinity;
 
-        for (let paramIdx = 0; paramIdx < sortParams.length; paramIdx++) {
-            const params = sortParams[paramIdx];
-            const { transformedPosition, scale, aabbMin, aabbMax } = params;
-            const cx = transformedPosition.x;
-            const cy = transformedPosition.y;
-            const cz = transformedPosition.z;
+        for (let paramIdx = 0, base = 0; base < aabbs.length; paramIdx++, base += 6) {
+            const { px: cx, py: cy, pz: cz, scale } = nodeTransforms[nodeIndices ? nodeIndices[paramIdx] : 0];
 
             // Check all 8 corners of the AABB for max radial distance
             for (let i = 0; i < 8; i++) {
-                const px = (i & 1) ? aabbMax[0] : aabbMin[0];
-                const py = (i & 2) ? aabbMax[1] : aabbMin[1];
-                const pz = (i & 4) ? aabbMax[2] : aabbMin[2];
+                const px = aabbs[(i & 1) ? base + 3 : base];
+                const py = aabbs[(i & 2) ? base + 4 : base + 1];
+                const pz = aabbs[(i & 4) ? base + 5 : base + 2];
 
                 const dx = px - cx;
                 const dy = py - cy;
@@ -346,8 +332,22 @@ function UnifiedSortWorker(myself) {
         return { minDist, maxDist };
     };
 
-    const sort = (sortParams, order, centersData) => {
+    // Packs per-placement params ({ transformedDirection, transformedPosition, offset, scale,
+    // aabbMin, aabbMax }) into the form the manager sends: transforms, AABBs in a flat array of
+    // doubles, and per placement the index of its transform (null for a single placement).
+    const packSortParams = (list) => {
+        const aabbs = new Float64Array(list.length * 6);
+        const nodeTransforms = list.map(({ transformedDirection: d, transformedPosition: p, offset, scale, aabbMin, aabbMax }, i) => {
+            aabbs.set(aabbMin, i * 6);
+            aabbs.set(aabbMax, i * 6 + 3);
+            return { dx: d.x, dy: d.y, dz: d.z, px: p.x, py: p.y, pz: p.z, offset, scale };
+        });
+        return { nodeTransforms, aabbs, nodeIndices: list.length > 1 ? Uint32Array.from(list.keys()) : null };
+    };
+
+    const sort = (params, order, centersData) => {
         const sortStartTime = performance.now();
+        const sortParams = Array.isArray(params) ? packSortParams(params) : params;
 
         // distance bounds from AABB projections per splat
         const { minDist, maxDist } = _radialSort ?

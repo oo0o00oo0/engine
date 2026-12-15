@@ -20,6 +20,10 @@ import { GSPLAT_DEBUG_NODE_AABBS, PROJECTION_ORTHOGRAPHIC } from '../constants.j
 
 const _invWorldMat = new Mat4();
 
+// a file's drawn nodes as `offset * nodeCount + node`, sorted to find contiguous runs (exact as
+// doubles: offsets within a file times the node count stay far below 2^53)
+let _runKeys = new Float64Array(64);
+
 const _tempCompletedUrls = [];
 const _tempDebugAabb = new BoundingBox();
 const _tempDebugNodeAabb = new BoundingBox();
@@ -91,6 +95,15 @@ class GSplatOctreeInstance {
      * @type {Uint32Array}
      */
     nodeAllocId;
+
+    /**
+     * Per file, its drawn intervals with contiguous nodes merged ({@link getCoalescedIntervals}),
+     * or null until asked for again after its intervals, resource or render form change.
+     *
+     * @type {({ intervals: number[], allocIds: number[], nodeIndices: number[], boundsIndices: number[], totalSplats: number }|null)[]}
+     * @private
+     */
+    _coalescedRuns;
 
     /**
      * Array of current placements per file. Index is fileIndex, value is GSplatPlacement or null.
@@ -472,6 +485,7 @@ class GSplatOctreeInstance {
         // Initialize file placements array
         const numFiles = octree.files.length;
         this.filePlacements = new Array(numFiles).fill(null);
+        this._coalescedRuns = new Array(numFiles).fill(null);
 
         // Handle environment if configured
         if (octree.environmentUrl) {
@@ -520,6 +534,7 @@ class GSplatOctreeInstance {
         this.pending.clear();
         this.prefetchPending.clear();
         this.filePlacements.length = 0;
+        this._coalescedRuns.length = 0;
 
         // Clean up environment placement
         if (this.environmentPlacement) {
@@ -703,6 +718,7 @@ class GSplatOctreeInstance {
 
         // Clear all internal state
         this.filePlacements.fill(null);
+        this._coalescedRuns.fill(null);
         this.activePlacements.clear();
         this.pending.clear();
         this.removedCandidates.clear();
@@ -1394,6 +1410,7 @@ class GSplatOctreeInstance {
                         for (const nodeIndex of placement.intervals.keys()) {
                             this.nodeAllocId[nodeIndex] = GsplatAllocId.get();
                         }
+                        this._coalescedRuns[fileIndex] = null;
                         this.dirtyModifiedPlacements = true;
                     }
                 }
@@ -1620,6 +1637,7 @@ class GSplatOctreeInstance {
         // Create interval as Vec2(start, end)
         const interval = new Vec2(offset, offset + this.octree.nodeSplats[nodeIndex] - 1);
         placement.intervals.set(nodeIndex, interval);
+        this._coalescedRuns[fileIndex] = null;
 
         this.dirtyModifiedPlacements = true;
     }
@@ -1643,6 +1661,7 @@ class GSplatOctreeInstance {
 
             // remove interval for this node from the placement
             placement.intervals.delete(nodeIndex);
+            this._coalescedRuns[fileIndex] = null;
             this.dirtyModifiedPlacements = true;
 
             // if this was the last reference, remove placement
@@ -1668,6 +1687,56 @@ class GSplatOctreeInstance {
     }
 
     /**
+     * A file's drawn intervals with nodes whose splats are contiguous in the file merged into one
+     * half-open interval each, cached until the file's intervals, resource or render form change.
+     * The drawn nodes come in plan order, so they are sorted by offset first. A merged interval
+     * keeps its first node's allocation id, as the same first node and length always cover the
+     * same splats, and is culled by the file's bounds (index `nodeCount + fileIndex`).
+     *
+     * @param {number} fileIndex - The file index.
+     * @param {Map<number, Vec2>} intervals - The file placement's intervals, by node index.
+     * @returns {{ intervals: number[], allocIds: number[], nodeIndices: number[], boundsIndices: number[], totalSplats: number }}
+     * The merged intervals, as pairs, with per interval its allocation id, first node and bounds
+     * index, and the count of splats they cover. Shared: read only.
+     */
+    getCoalescedIntervals(fileIndex, intervals) {
+        let runs = this._coalescedRuns[fileIndex];
+        if (runs) return runs;
+
+        const { nodeCount, nodeOffset, nodeSplats } = this.octree;
+        const n = intervals.size;
+        if (_runKeys.length < n) {
+            _runKeys = new Float64Array(Math.max(n, _runKeys.length * 2));
+        }
+        let k = 0;
+        for (const nodeIndex of intervals.keys()) {
+            _runKeys[k++] = nodeOffset[nodeIndex] * nodeCount + nodeIndex;
+        }
+        const keys = _runKeys.subarray(0, n).sort();
+
+        runs = { intervals: [], allocIds: [], nodeIndices: [], boundsIndices: [], totalSplats: 0 };
+        for (let i = 0; i < n;) {
+            const firstNode = keys[i] % nodeCount;
+            const start = (keys[i] - firstNode) / nodeCount;
+            let end = start + nodeSplats[firstNode];
+            let runNodes = 1;
+            for (i++; i < n; i++, runNodes++) {
+                const node = keys[i] % nodeCount;
+                if ((keys[i] - node) / nodeCount !== end) break;
+                end += nodeSplats[node];
+            }
+            runs.intervals.push(start, end);
+            runs.allocIds.push(this.nodeAllocId[firstNode]);
+            runs.nodeIndices.push(firstNode);
+            runs.boundsIndices.push(runNodes === 1 ? firstNode : nodeCount + fileIndex);
+            runs.totalSplats += end - start;
+        }
+
+        this._coalescedRuns[fileIndex] = runs;
+        return runs;
+    }
+
+    /**
      * Gives a file's placement the file's loaded resource (including replacing the previous
      * resource when a unit upgrades form in place), and adds it to the active placement set.
      *
@@ -1687,6 +1756,7 @@ class GSplatOctreeInstance {
                 for (const nodeIndex of placement.intervals.keys()) {
                     this.nodeAllocId[nodeIndex] = GsplatAllocId.get();
                 }
+                this._coalescedRuns[fileIndex] = null;
             }
             placement.resource = res;
 
