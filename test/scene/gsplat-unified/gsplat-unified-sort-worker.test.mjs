@@ -38,14 +38,11 @@ describe('UnifiedSortWorker', function () {
             data: {
                 command: 'sort',
                 // the directional sort runs along the camera's +Z, which points backwards
-                sortParams: [{
-                    transformedPosition: { x: 0, y: 0, z: 0 },
-                    transformedDirection: { x: 0, y: 0, z: 1 },
-                    offset: 0,
-                    scale: 1,
-                    aabbMin: min,
-                    aabbMax: max
-                }],
+                sortParams: {
+                    nodeTransforms: [{ dx: 0, dy: 0, dz: 1, px: 0, py: 0, pz: 0, offset: 0, scale: 1 }],
+                    aabbs: Float64Array.from([...min, ...max]),
+                    nodeIndices: null
+                },
                 radialSorting,
                 nearClip,
                 logDepthKeys,
@@ -166,14 +163,6 @@ describe('UnifiedSortWorker', function () {
             { dx: 0.12, dy: -0.31, dz: 0.94, px: 0.7, py: -1.3, pz: 9.1, offset: -6.25, scale: 1.5 },
             { dx: -0.6, dy: 0.08, dz: 0.79, px: -2.2, py: 0.4, pz: 7.3, offset: -3.5, scale: 0.75 }
         ];
-        const legacyOf = (node, { min, max }) => ({
-            transformedDirection: { x: node.dx, y: node.dy, z: node.dz },
-            transformedPosition: { x: node.px, y: node.py, z: node.pz },
-            offset: node.offset,
-            scale: node.scale,
-            aabbMin: min,
-            aabbMax: max
-        });
 
         for (const [mode, options] of [
             ['radial', { radialSorting: true, logDepthKeys: false }],
@@ -181,17 +170,14 @@ describe('UnifiedSortWorker', function () {
             ['orthographic linear', { radialSorting: false, logDepthKeys: false }]
         ]) {
             for (const nodeIndices of [null, Uint32Array.of(0, 1, 0)]) {
-                it(`sorts as per-placement params do (${mode}, ${nodeIndices ? 'two nodes' : 'one node'})`, function () {
-                    const aabbs = new Float64Array(placements.length * 6);
-                    const legacy = placements.map((centers, i) => {
-                        const box = aabbOf(centers);
-                        aabbs.set([...box.min, ...box.max], i * 6);
-                        return legacyOf(nodes[nodeIndices ? nodeIndices[i] : 0], box);
-                    });
+                it(`sorts back to front (${mode}, ${nodeIndices ? 'two nodes' : 'one node'})`, function () {
+                    const aabbs = Float64Array.from(placements.flatMap((centers) => {
+                        const { min, max } = aabbOf(centers);
+                        return [...min, ...max];
+                    }));
                     const packed = { nodeTransforms: nodeIndices ? nodes : [nodes[0]], aabbs, nodeIndices };
 
                     const order = sortPlacements(placements, packed, options);
-                    expect(order).to.deep.equal(sortPlacements(placements, legacy, options));
                     expect(new Set(order).size).to.equal(300);
 
                     // back to front under each placement's own node: radial distances fall, and

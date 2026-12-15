@@ -1115,16 +1115,17 @@ class GSplatWorld {
                 _splatsWithSH.push(splat);
 
                 if (splat.octreeInstance) {
-                    // Per-node accumulation for octree splats, compared squared against the node's
-                    // squared distance
+                    // Per-node accumulation for octree splats, compared squared against the squared
+                    // distance at the interval's bounds index (a merged interval's file's nearest node)
                     const nodeIndices = splat.intervalNodeIndices;
+                    const distIndices = splat.intervalBoundsIndices ?? nodeIndices;
                     const ratioSq = ratio * ratio;
                     const { nodeColorTranslation, nodeDistSq } = splat.octreeInstance;
                     for (let j = 0; j < nodeIndices.length; j++) {
                         const ni = nodeIndices[j];
                         const accumulated = nodeColorTranslation[ni] + translationDelta;
                         nodeColorTranslation[ni] = accumulated;
-                        if (refreshAll || accumulated * accumulated >= ratioSq * Math.max(1, nodeDistSq[ni])) {
+                        if (refreshAll || accumulated * accumulated >= ratioSq * Math.max(1, nodeDistSq[distIndices[j]])) {
                             _changedColorAllocIds.add(splat.intervalAllocIds[j]);
                             nodeColorTranslation[ni] = 0;
                             uploadedBlocks++;

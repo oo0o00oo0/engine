@@ -332,22 +332,8 @@ function UnifiedSortWorker(myself) {
         return { minDist, maxDist };
     };
 
-    // Packs per-placement params ({ transformedDirection, transformedPosition, offset, scale,
-    // aabbMin, aabbMax }) into the form the manager sends: transforms, AABBs in a flat array of
-    // doubles, and per placement the index of its transform (null for a single placement).
-    const packSortParams = (list) => {
-        const aabbs = new Float64Array(list.length * 6);
-        const nodeTransforms = list.map(({ transformedDirection: d, transformedPosition: p, offset, scale, aabbMin, aabbMax }, i) => {
-            aabbs.set(aabbMin, i * 6);
-            aabbs.set(aabbMax, i * 6 + 3);
-            return { dx: d.x, dy: d.y, dz: d.z, px: p.x, py: p.y, pz: p.z, offset, scale };
-        });
-        return { nodeTransforms, aabbs, nodeIndices: list.length > 1 ? Uint32Array.from(list.keys()) : null };
-    };
-
-    const sort = (params, order, centersData) => {
+    const sort = (sortParams, order, centersData) => {
         const sortStartTime = performance.now();
-        const sortParams = Array.isArray(params) ? packSortParams(params) : params;
 
         // distance bounds from AABB projections per splat
         const { minDist, maxDist } = _radialSort ?

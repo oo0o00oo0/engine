@@ -249,7 +249,8 @@ class GSplatSogData {
 
     /**
      * Whether this data destroys its {@link codebookTexture}: false when a texture pool shares
-     * it between the units of a store.
+     * it between the units of a store. A {@link textureHandle} does not say this, as the SOG
+     * parsers' handle holds only the file textures, not the codebook built here.
      *
      * @type {boolean}
      * @ignore

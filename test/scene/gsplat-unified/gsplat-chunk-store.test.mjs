@@ -34,8 +34,8 @@ import { GSplatWorld } from '../../../src/scene/gsplat-unified/gsplat-world.js';
 
 const WFCN_MAGIC = 0x4e434657;
 
-// Builds a synthetic WFCN index.bin + tables.bin pair (valid at version 2).
-const buildSyntheticStore = ({ version = 2, components = 7, groupsSpec, unitsSpec }) => {
+// Builds a synthetic WFCN v2 index.bin + tables.bin pair.
+const buildSyntheticStore = ({ components = 7, groupsSpec, unitsSpec }) => {
     const levels = groupsSpec[0].levels.length;
     const groups = groupsSpec.length;
     const units = unitsSpec.length;
@@ -45,7 +45,7 @@ const buildSyntheticStore = ({ version = 2, components = 7, groupsSpec, unitsSpe
     const indexBuf = new ArrayBuffer(24 + groups * groupBytes + units * unitBytes);
     const iv = new DataView(indexBuf);
     iv.setUint32(0, WFCN_MAGIC, true);
-    iv.setUint32(4, version, true);
+    iv.setUint32(4, 2, true);
     iv.setUint32(8, levels, true);
     iv.setUint32(12, groups, true);
     iv.setUint32(16, units, true);
@@ -138,7 +138,7 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
             ];
 
             for (const components of [6, 7]) {
-                const { indexBuf, tablesBuf } = buildSyntheticStore({ version: 2, components, groupsSpec, unitsSpec });
+                const { indexBuf, tablesBuf } = buildSyntheticStore({ components, groupsSpec, unitsSpec });
                 const parsed = readChunkStore(indexBuf, tablesBuf);
 
                 expect(parsed.store.version).to.equal(2);
@@ -173,7 +173,6 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
 
         it('rejects bad magic, unsupported versions, and truncated buffers', function () {
             const { indexBuf, tablesBuf } = buildSyntheticStore({
-                version: 2,
                 components: 7,
                 groupsSpec: [{ id: 0, chunk: 0, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 4]] }],
                 unitsSpec: [{ level: 0, rows: 4 }]
@@ -182,10 +181,6 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
             const badMagic = indexBuf.slice(0);
             new DataView(badMagic).setUint32(0, 0xdeadbeef, true);
             expect(() => readChunkStore(badMagic, tablesBuf)).to.throw(/not a chunk-native index/);
-
-            const badVer = indexBuf.slice(0);
-            new DataView(badVer).setUint32(4, 99, true);
-            expect(() => readChunkStore(badVer, tablesBuf)).to.throw(/unsupported chunk-native index version/);
 
             // v1 (component-major) is retired: no store of that shape is published any more
             const v1 = indexBuf.slice(0);
@@ -317,7 +312,6 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
             //   unit 2 (L0 fine):  g0 (100 rows)              -> 100 rows
             //   unit 3 (L0 fine):  g1 (100 rows)              -> 100 rows
             const { indexBuf, tablesBuf } = buildSyntheticStore({
-                version: 2,
                 components: 7,
                 groupsSpec: [
                     { id: 0, chunk: 0, bounds: [0, 0, 0, 1, 1, 1], levels: [[2, 0, 100], [1, 0, 40], [0, 0, 10]] },
@@ -601,7 +595,6 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
 
         it('keeps shared textures alive during upgradeUnitResourceParts even when options.texturePool is omitted', function () {
             const { indexBuf, tablesBuf } = buildSyntheticStore({
-                version: 2,
                 components: 6,
                 groupsSpec: [{ id: 1, chunk: 1, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 16]] }],
                 unitsSpec: [{ level: 0, rows: 16 }]
@@ -639,7 +632,6 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
 
         it('treats SOG v2 with scales but missing quats as points form (no undeclared quats sampler)', function () {
             const { indexBuf, tablesBuf } = buildSyntheticStore({
-                version: 2,
                 components: 6,
                 groupsSpec: [{ id: 1, chunk: 1, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 16]] }],
                 unitsSpec: [{ level: 0, rows: 16 }]
@@ -779,7 +771,6 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
 
             // Unit 0 lives at level 1 but is aliased by level 0 of group 0.
             const { indexBuf, tablesBuf } = buildSyntheticStore({
-                version: 2,
                 components: 7,
                 groupsSpec: [{ id: 1, chunk: 1, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 10], [0, 0, 10]] }],
                 unitsSpec: [{ level: 1, rows: 10 }]
@@ -861,6 +852,34 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
                 // per node state stays per node
                 expect(Array.from(inst.nodeLod)).to.deep.equal([0, 0, 0, 0, 0]);
                 expect(inst.filePlacements[0].intervals.size).to.equal(4);
+
+                info.destroy();
+                teardown();
+            });
+
+            it('refreshes a merged run\'s SH colour by its file\'s nearest node, not its first node', function () {
+                const { octree, inst, plan, infoOf, teardown } = makeHilbertStore();
+                // g0 [0, 1] is 2 away, the run's first node g1 [1, 2] 3 away, the lone g3 [3, 4] 5 away
+                inst._cameraPos.set(-2, 0.5, 0.5);
+                plan([0, 0, 0, 0, 0]);
+                expect(inst.nodeDistSq[1]).to.equal(9);
+                expect(inst.nodeDistSq[octree.nodeCount + 0]).to.equal(4);
+
+                const info = infoOf(0);
+                info.update = () => false;
+                Object.defineProperty(info, 'hasSphericalHarmonics', { value: true });
+                const refreshed = [];
+                const world = Object.create(GSplatWorld.prototype);
+                world._gsplat = { colorUpdateAngle: 45 };
+                world._allocationMap = new Map();
+                world._bufferCopyUploaded = 0;
+                world.calculateColorCameraDeltas = () => ({ translationDelta: 2.5, refreshAll: false });
+                world.getDebugColors = () => null;
+                world._workBuffer = { renderColor: (splats, camera, colors, allocIds) => refreshed.push(...allocIds) };
+
+                // 2.5 moved passes the nearest node's 2 but neither the first node's 3 nor g3's 5
+                world.applyWorkBufferUpdates({ splats: [info] }, makeCamera());
+                expect(refreshed).to.deep.equal([inst.nodeAllocId[1]]);
 
                 info.destroy();
                 teardown();

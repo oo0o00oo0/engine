@@ -1,6 +1,7 @@
 import { expect } from 'chai';
 import sinon from 'sinon';
 
+import { PIXELFORMAT_RGBA8 } from '../../src/platform/graphics/constants.js';
 import { NullGraphicsDevice } from '../../src/platform/graphics/null/null-graphics-device.js';
 import { Texture } from '../../src/platform/graphics/texture.js';
 import { WebglGraphicsDevice } from '../../src/platform/graphics/webgl/webgl-graphics-device.js';
@@ -167,5 +168,23 @@ describe('GSplatSogData GPU preparation', function () {
         expect(generate.called).to.be.false;
         expect(device.hasEvent('devicerestored')).to.be.false;
         expect(device.hasEvent('destroy')).to.be.false;
+    });
+});
+
+describe('GSplatSogData codebook texture', function () {
+    it('destroys the codebook it built even when a texture handle holds its file textures', function () {
+        const device = new NullGraphicsDevice({ width: 1, height: 1 });
+        const codebook = Array.from({ length: 256 }, (_, i) => i / 256);
+        const data = new GSplatSogData();
+        data.meta = { version: 2, scales: { codebook }, sh0: { codebook }, shN: { codebook } };
+        data.means_l = new Texture(device, { width: 4, height: 4, format: PIXELFORMAT_RGBA8, mipmaps: false });
+
+        // as the SOG parsers set it: the texture cache's handle on the files' textures only
+        data.textureHandle = { release() {} };
+        data.prepareCodebook();
+        const texture = data.codebookTexture;
+        data.destroy();
+        expect(texture.device).to.equal(null);
+        device.destroy();
     });
 });

@@ -107,15 +107,16 @@ describe('GSplatUnifiedSorter#setSortParams', function () {
 
     it('reports whether it sent the job, so a turned away sort can be asked for again', function () {
         const sorter = makeSorter();
-        expect(sorter.setSortParams([], false, 0.1, true)).to.equal(true);
+        const params = { nodeTransforms: [], aabbs: new Float64Array(0), nodeIndices: null };
+        expect(sorter.setSortParams(params, false, 0.1, true)).to.equal(true);
 
         // a job of this version is in flight
-        expect(sorter.setSortParams([], false, 0.1, true)).to.equal(false);
+        expect(sorter.setSortParams(params, false, 0.1, true)).to.equal(false);
         expect(sorter.posted).to.equal(1);
 
         // the job returned
         sorter.jobsInFlight = 0;
-        expect(sorter.setSortParams([], false, 0.1, true)).to.equal(true);
+        expect(sorter.setSortParams(params, false, 0.1, true)).to.equal(true);
         expect(sorter.posted).to.equal(2);
     });
 

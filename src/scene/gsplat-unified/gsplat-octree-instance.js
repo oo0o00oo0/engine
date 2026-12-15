@@ -76,7 +76,9 @@ class GSplatOctreeInstance {
 
     /**
      * Per node, the squared world-space distance from the camera, with the FOV compensation and
-     * the behind-camera penalty folded in, see {@link GSplatOctreeInstance#measureTreeNode}.
+     * the behind-camera penalty folded in, see {@link GSplatOctreeInstance#measureTreeNode}. Then,
+     * at the merged intervals' bounds index `nodeCount + fileIndex`, the nearest of the file's
+     * drawn nodes under a chunk plan.
      *
      * @type {Float64Array}
      */
@@ -475,7 +477,7 @@ class GSplatOctreeInstance {
 
         const nodeCount = octree.nodeCount;
         this.nodeLod = new Int8Array(nodeCount).fill(-1);
-        this.nodeDistSq = new Float64Array(nodeCount);
+        this.nodeDistSq = new Float64Array(nodeCount + octree.files.length);
         this.nodeColorTranslation = new Float32Array(nodeCount);
         this.nodeAllocId = new Uint32Array(nodeCount);
         for (let i = 0; i < nodeCount; i++) {
@@ -1383,14 +1385,22 @@ class GSplatOctreeInstance {
             }
         }
 
-        // Phase 1: apply newly drawn nodes and swap placements whose unit upgraded form in place.
+        // Phase 1: apply newly drawn nodes and swap placements whose unit upgraded form in place,
+        // each drawn file's distance becoming its nearest drawn node's.
+        const nodeDistSq = this.nodeDistSq;
+        for (let i = 0; i < drawnCount; i++) {
+            const fileIndex = nodeFile[drawn[i]];
+            if (fileIndex !== -1) nodeDistSq[nodeCount + fileIndex] = Infinity;
+        }
         for (let i = 0; i < drawnCount; i++) {
             const n = drawn[i];
             drawStamp[n] = stamp;
             const level = nodeLevel[n];
             const fileIndex = nodeFile[n];
-            this.nodeDistSq[n] = this._measureNodeDistanceSq(n);
+            const distSq = this._measureNodeDistanceSq(n);
+            nodeDistSq[n] = distSq;
             if (fileIndex !== -1) {
+                nodeDistSq[nodeCount + fileIndex] = Math.min(nodeDistSq[nodeCount + fileIndex], distSq);
                 if (nodeLod[n] !== level) {
                     this.incrementFileRef(fileIndex, n, level);
                     if (this.filePlacements[fileIndex]?.resource) {
@@ -1691,7 +1701,8 @@ class GSplatOctreeInstance {
      * half-open interval each, cached until the file's intervals, resource or render form change.
      * The drawn nodes come in plan order, so they are sorted by offset first. A merged interval
      * keeps its first node's allocation id, as the same first node and length always cover the
-     * same splats, and is culled by the file's bounds (index `nodeCount + fileIndex`).
+     * same splats, and is culled by the file's bounds (index `nodeCount + fileIndex`), whose
+     * {@link GSplatOctreeInstance#nodeDistSq} entry also paces its SH colour refresh.
      *
      * @param {number} fileIndex - The file index.
      * @param {Map<number, Vec2>} intervals - The file placement's intervals, by node index.

@@ -239,9 +239,8 @@ class GSplatUnifiedSorter extends EventHandler {
     /**
      * Sends sorting parameters to the sorter. Called every frame sorting is needed.
      *
-     * @param {object|object[]} params - The sorting parameters: `{ nodeTransforms, aabbs,
-     * nodeIndices }`, whose typed arrays are transferred to the worker, or an array of per-splat
-     * parameters.
+     * @param {object} params - The sorting parameters: `{ nodeTransforms, aabbs, nodeIndices }`,
+     * whose typed arrays are transferred to the worker.
      * @param {boolean} radialSorting - Whether to use radial distance sorting.
      * @param {number} nearClip - The camera's near clip distance, which log spaced sort keys start
      * inside of.
