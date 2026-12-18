@@ -35,9 +35,9 @@ const toDataView = (input) => {
 };
 
 /**
- * Reads a chunk-native store's binary index (`index.bin`, `WFCN` v2 unit-blob,
- * `components = 6 | 7`) and `tables.bin` into flat octree node arrays, unit metadata, and
- * per-unit SOG v2 meta builders.
+ * Reads a chunk-native store's binary index (`index.bin`, `WFCN` v3 unit-blob, 7 components) and
+ * `tables.bin` into flat octree node arrays, unit metadata, and per-unit SOG v2 meta builders. A
+ * group's id is its index.
  *
  * Each group is a chain of `levels` nodes with its coarsest level on top, so node
  * `(levels - 1 - level) * groups + group` holds that level of that group, breadth first.
@@ -52,7 +52,7 @@ const readChunkStore = (index, tables) => {
         throw new Error('not a chunk-native index');
     }
     const version = v.getUint32(4, true);
-    if (version !== 2) {
+    if (version !== 3) {
         throw new Error(`unsupported chunk-native index version: ${version}`);
     }
     const levels = v.getUint32(8, true);
@@ -62,11 +62,11 @@ const readChunkStore = (index, tables) => {
     if (levels < 1) {
         throw new Error('chunk-native index must have at least 1 level');
     }
-    if (components < 6) {
-        throw new Error(`chunk-native index requires at least 6 components, got ${components}`);
+    if (components !== 7) {
+        throw new Error(`chunk-native index requires 7 components, got ${components}`);
     }
 
-    const groupBytes = 32 + 12 * levels;
+    const groupBytes = 28 + 12 * levels;
     const unitBase = 24 + groups * groupBytes;
     const unitBytes = 36 + 4 * components;
     if (v.byteLength !== unitBase + units * unitBytes) {
@@ -100,7 +100,6 @@ const readChunkStore = (index, tables) => {
     }
 
     const count = levels * groups;
-    const id = new Uint32Array(groups);
     const chunk = new Int32Array(groups);
     const parent = new Int32Array(count);
     const childStart = new Int32Array(count);
@@ -115,14 +114,13 @@ const readChunkStore = (index, tables) => {
 
     for (let g = 0; g < groups; g++) {
         const at = 24 + g * groupBytes;
-        id[g] = v.getUint32(at, true);
-        chunk[g] = v.getInt32(at + 4, true);
-        const bx0 = v.getFloat32(at + 8, true);
-        const by0 = v.getFloat32(at + 12, true);
-        const bz0 = v.getFloat32(at + 16, true);
-        const bx1 = v.getFloat32(at + 20, true);
-        const by1 = v.getFloat32(at + 24, true);
-        const bz1 = v.getFloat32(at + 28, true);
+        chunk[g] = v.getInt32(at, true);
+        const bx0 = v.getFloat32(at + 4, true);
+        const by0 = v.getFloat32(at + 8, true);
+        const bz0 = v.getFloat32(at + 12, true);
+        const bx1 = v.getFloat32(at + 16, true);
+        const by1 = v.getFloat32(at + 20, true);
+        const bz1 = v.getFloat32(at + 24, true);
         if (bx0 < min[0]) min[0] = bx0;
         if (by0 < min[1]) min[1] = by0;
         if (bz0 < min[2]) min[2] = bz0;
@@ -132,7 +130,7 @@ const readChunkStore = (index, tables) => {
 
         for (let l = 0; l < levels; l++) {
             const n = (levels - 1 - l) * groups + g;
-            const place = at + 32 + l * 12;
+            const place = at + 28 + l * 12;
             parent[n] = l === levels - 1 ? -1 : n - groups;
             childStart[n] = l > 0 ? n + groups : count;
             childCount[n] = l > 0 ? 1 : 0;
@@ -208,7 +206,6 @@ const readChunkStore = (index, tables) => {
         groups,
         units,
         components,
-        groupId: id,
         groupChunk: chunk,
         unitLevel,
         unitTableSet,
@@ -224,7 +221,7 @@ const readChunkStore = (index, tables) => {
             filenames: Array.from({ length: units }, (_, u) => `u/${u}/meta.json`),
             nodes: { parent, childStart, childCount, level, file, offset, splats, bounds },
             bound: { min, max },
-            groups: { id, chunk },
+            groups: { chunk },
             store
         },
         store,

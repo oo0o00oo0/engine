@@ -1,5 +1,3 @@
-import { existsSync, readFileSync } from 'node:fs';
-
 import { expect } from 'chai';
 
 import { GSplatChunkStoreParser, readChunkStore } from '../../../src/framework/parsers/gsplat-chunk-store.js';
@@ -34,18 +32,19 @@ import { GSplatWorld } from '../../../src/scene/gsplat-unified/gsplat-world.js';
 
 const WFCN_MAGIC = 0x4e434657;
 
-// Builds a synthetic WFCN v2 index.bin + tables.bin pair.
-const buildSyntheticStore = ({ components = 7, groupsSpec, unitsSpec }) => {
+// Builds a synthetic WFCN v3 index.bin + tables.bin pair.
+const buildSyntheticStore = ({ groupsSpec, unitsSpec }) => {
+    const components = 7;
     const levels = groupsSpec[0].levels.length;
     const groups = groupsSpec.length;
     const units = unitsSpec.length;
 
-    const groupBytes = 32 + 12 * levels;
+    const groupBytes = 28 + 12 * levels;
     const unitBytes = 36 + 4 * components;
     const indexBuf = new ArrayBuffer(24 + groups * groupBytes + units * unitBytes);
     const iv = new DataView(indexBuf);
     iv.setUint32(0, WFCN_MAGIC, true);
-    iv.setUint32(4, 2, true);
+    iv.setUint32(4, 3, true);
     iv.setUint32(8, levels, true);
     iv.setUint32(12, groups, true);
     iv.setUint32(16, units, true);
@@ -53,9 +52,8 @@ const buildSyntheticStore = ({ components = 7, groupsSpec, unitsSpec }) => {
 
     let o = 24;
     for (const g of groupsSpec) {
-        iv.setUint32(o, g.id, true);
-        iv.setInt32(o + 4, g.chunk, true);
-        o += 8;
+        iv.setInt32(o, g.chunk, true);
+        o += 4;
         for (let k = 0; k < 6; k++, o += 4) iv.setFloat32(o, g.bounds[k], true);
         for (let l = 0; l < levels; l++) {
             const [unit, offset, count] = g.levels[l];
@@ -124,11 +122,11 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
         device.destroy();
     });
 
-    describe('WFCN binary index.bin (v2) and tables.bin', function () {
-        it('parses WFCN v2 with 6 components and with 7 (identity) identically into flat octree arrays', function () {
+    describe('WFCN binary index.bin (v3) and tables.bin', function () {
+        it('parses WFCN v3 into flat octree arrays', function () {
             const groupsSpec = [
-                { id: 10, chunk: 10, bounds: [0, 0, 0, 1, 1, 1], levels: [[2, 0, 100], [1, 0, 40], [0, 0, 10]] },
-                { id: 100000, chunk: -1, bounds: [1, 0, 0, 2, 1, 1], levels: [[3, 0, 80], [1, 40, 30], [0, 10, 8]] }
+                { chunk: 10, bounds: [0, 0, 0, 1, 1, 1], levels: [[2, 0, 100], [1, 0, 40], [0, 0, 10]] },
+                { chunk: -1, bounds: [1, 0, 0, 2, 1, 1], levels: [[3, 0, 80], [1, 40, 30], [0, 10, 8]] }
             ];
             const unitsSpec = [
                 { level: 2, rows: 18 },
@@ -137,44 +135,41 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
                 { level: 0, rows: 80 }
             ];
 
-            for (const components of [6, 7]) {
-                const { indexBuf, tablesBuf } = buildSyntheticStore({ components, groupsSpec, unitsSpec });
-                const parsed = readChunkStore(indexBuf, tablesBuf);
+            const { indexBuf, tablesBuf } = buildSyntheticStore({ groupsSpec, unitsSpec });
+            const parsed = readChunkStore(indexBuf, tablesBuf);
 
-                expect(parsed.store.version).to.equal(2);
-                expect(parsed.store.components).to.equal(components);
-                expect(parsed.store.levels).to.equal(3);
-                expect(parsed.store.groups).to.equal(2);
-                expect(parsed.store.units).to.equal(4);
-                expect(Array.from(parsed.data.groups.id)).to.deep.equal([10, 100000]);
-                expect(Array.from(parsed.data.groups.chunk)).to.deep.equal([10, -1]);
+            expect(parsed.store.version).to.equal(3);
+            expect(parsed.store.components).to.equal(7);
+            expect(parsed.store.levels).to.equal(3);
+            expect(parsed.store.groups).to.equal(2);
+            expect(parsed.store.units).to.equal(4);
+            expect(parsed.data.groups).to.have.all.keys('chunk');
+            expect(Array.from(parsed.data.groups.chunk)).to.deep.equal([10, -1]);
 
-                const resource = new GSplatOctreeResource('/store/index.bin', parsed.data, null);
-                const { octree } = resource;
-                expect(octree.nodeCount).to.equal(6);
-                expect(octree.groupCount).to.equal(2);
-                expect(octree.assetLoader).to.equal(null);
-                // Breadth-first coarsest-first layout: [L2 g0, L2 g1, L1 g0, L1 g1, L0 g0, L0 g1]
-                expect(Array.from(octree.nodeLevel)).to.deep.equal([2, 2, 1, 1, 0, 0]);
-                expect(Array.from(octree.nodeFile)).to.deep.equal([0, 0, 1, 1, 2, 3]);
-                expect(Array.from(octree.nodeOffset)).to.deep.equal([0, 10, 0, 40, 0, 0]);
-                expect(Array.from(octree.nodeSplats)).to.deep.equal([10, 8, 40, 30, 100, 80]);
-                expect(resource.numSplats).to.equal(180);
+            const resource = new GSplatOctreeResource('/store/index.bin', parsed.data, null);
+            const { octree } = resource;
+            expect(octree.nodeCount).to.equal(6);
+            expect(octree.groupCount).to.equal(2);
+            expect(octree.assetLoader).to.equal(null);
+            // Breadth-first coarsest-first layout: [L2 g0, L2 g1, L1 g0, L1 g1, L0 g0, L0 g1]
+            expect(Array.from(octree.nodeLevel)).to.deep.equal([2, 2, 1, 1, 0, 0]);
+            expect(Array.from(octree.nodeFile)).to.deep.equal([0, 0, 1, 1, 2, 3]);
+            expect(Array.from(octree.nodeOffset)).to.deep.equal([0, 10, 0, 40, 0, 0]);
+            expect(Array.from(octree.nodeSplats)).to.deep.equal([10, 8, 40, 30, 100, 80]);
+            expect(resource.numSplats).to.equal(180);
 
-                const u0Meta = parsed.unitMeta(0);
-                expect(u0Meta.version).to.equal(2);
-                expect(u0Meta.count).to.equal(18);
-                expect(u0Meta.shN.count).to.equal(65536);
-                expect(u0Meta.scales.codebook).to.have.lengthOf(256);
+            const u0Meta = parsed.unitMeta(0);
+            expect(u0Meta.version).to.equal(2);
+            expect(u0Meta.count).to.equal(18);
+            expect(u0Meta.shN.count).to.equal(65536);
+            expect(u0Meta.scales.codebook).to.have.lengthOf(256);
 
-                resource.destroy();
-            }
+            resource.destroy();
         });
 
         it('rejects bad magic, unsupported versions, and truncated buffers', function () {
             const { indexBuf, tablesBuf } = buildSyntheticStore({
-                components: 7,
-                groupsSpec: [{ id: 0, chunk: 0, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 4]] }],
+                groupsSpec: [{ chunk: 0, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 4]] }],
                 unitsSpec: [{ level: 0, rows: 4 }]
             });
 
@@ -182,32 +177,17 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
             new DataView(badMagic).setUint32(0, 0xdeadbeef, true);
             expect(() => readChunkStore(badMagic, tablesBuf)).to.throw(/not a chunk-native index/);
 
-            // v1 (component-major) is retired: no store of that shape is published any more
-            const v1 = indexBuf.slice(0);
-            new DataView(v1).setUint32(4, 1, true);
-            expect(() => readChunkStore(v1, tablesBuf)).to.throw(/unsupported chunk-native index version: 1/);
+            // v2 (group ids, identity through member tables) is retired: no store of that shape is published any more
+            const v2 = indexBuf.slice(0);
+            new DataView(v2).setUint32(4, 2, true);
+            expect(() => readChunkStore(v2, tablesBuf)).to.throw(/unsupported chunk-native index version: 2/);
+
+            const sixComponents = indexBuf.slice(0);
+            new DataView(sixComponents).setUint32(20, 6, true);
+            expect(() => readChunkStore(sixComponents, tablesBuf)).to.throw(/requires 7 components, got 6/);
 
             expect(() => readChunkStore(indexBuf.slice(0, indexBuf.byteLength - 4), tablesBuf)).to.throw(/size mismatch/);
             expect(() => readChunkStore(indexBuf, tablesBuf.slice(0, 16))).to.throw(/tables size mismatch/);
-        });
-
-        it('parses the real scratch WFCN store when present on disk', function () {
-            const dir = '/workspace/scratch/semantic-streaming-7dec/stores/p1-hilbert-2K-shared-e1-id';
-            if (!existsSync(`${dir}/index.bin`) || !existsSync(`${dir}/tables.bin`)) {
-                this.skip();
-                return;
-            }
-            const parsed = readChunkStore(readFileSync(`${dir}/index.bin`), readFileSync(`${dir}/tables.bin`));
-            expect(parsed.store.levels).to.equal(8);
-            expect(parsed.store.groups).to.equal(2012);
-            expect(parsed.store.units).to.equal(1349);
-            expect(parsed.store.components).to.equal(7);
-
-            const resource = new GSplatOctreeResource(`${dir}/index.bin`, parsed.data, null);
-            expect(resource.octree.nodeCount).to.equal(8 * 2012);
-            expect(resource.octree.groupCount).to.equal(2012);
-            expect(resource.numSplats).to.be.greaterThan(0);
-            resource.destroy();
         });
     });
 
@@ -312,10 +292,9 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
             //   unit 2 (L0 fine):  g0 (100 rows)              -> 100 rows
             //   unit 3 (L0 fine):  g1 (100 rows)              -> 100 rows
             const { indexBuf, tablesBuf } = buildSyntheticStore({
-                components: 7,
                 groupsSpec: [
-                    { id: 0, chunk: 0, bounds: [0, 0, 0, 1, 1, 1], levels: [[2, 0, 100], [1, 0, 40], [0, 0, 10]] },
-                    { id: 1, chunk: 1, bounds: [2, 0, 0, 3, 1, 1], levels: [[3, 0, 100], [1, 40, 40], [0, 10, 10]] }
+                    { chunk: 0, bounds: [0, 0, 0, 1, 1, 1], levels: [[2, 0, 100], [1, 0, 40], [0, 0, 10]] },
+                    { chunk: 1, bounds: [2, 0, 0, 3, 1, 1], levels: [[3, 0, 100], [1, 40, 40], [0, 10, 10]] }
                 ],
                 unitsSpec: [
                     { level: 2, rows: 20 },
@@ -629,8 +608,7 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
 
         it('keeps shared textures alive during upgradeUnitResourceParts even when options.texturePool is omitted', function () {
             const { indexBuf, tablesBuf } = buildSyntheticStore({
-                components: 6,
-                groupsSpec: [{ id: 1, chunk: 1, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 16]] }],
+                groupsSpec: [{ chunk: 1, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 16]] }],
                 unitsSpec: [{ level: 0, rows: 16 }]
             });
             const parsed = readChunkStore(indexBuf, tablesBuf);
@@ -666,8 +644,7 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
 
         it('treats SOG v2 with scales but missing quats as points form (no undeclared quats sampler)', function () {
             const { indexBuf, tablesBuf } = buildSyntheticStore({
-                components: 6,
-                groupsSpec: [{ id: 1, chunk: 1, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 16]] }],
+                groupsSpec: [{ chunk: 1, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 16]] }],
                 unitsSpec: [{ level: 0, rows: 16 }]
             });
             const parsed = readChunkStore(indexBuf, tablesBuf);
@@ -805,8 +782,7 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
 
             // Unit 0 lives at level 1 but is aliased by level 0 of group 0.
             const { indexBuf, tablesBuf } = buildSyntheticStore({
-                components: 7,
-                groupsSpec: [{ id: 1, chunk: 1, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 10], [0, 0, 10]] }],
+                groupsSpec: [{ chunk: 1, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 0, 10], [0, 0, 10]] }],
                 unitsSpec: [{ level: 1, rows: 10 }]
             });
             const parsed = readChunkStore(indexBuf, tablesBuf);
@@ -822,11 +798,11 @@ describe('GSplat chunk-store (WFCN, c1, c4, Ruling 3(b))', function () {
             const makeHilbertStore = () => {
                 const { indexBuf, tablesBuf } = buildSyntheticStore({
                     groupsSpec: [
-                        { id: 0, chunk: 0, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 30, 10]] },
-                        { id: 1, chunk: 1, bounds: [1, 0, 0, 2, 1, 1], levels: [[0, 0, 10]] },
-                        { id: 2, chunk: 2, bounds: [2, 0, 0, 3, 1, 1], levels: [[0, 10, 20]] },
-                        { id: 3, chunk: 3, bounds: [3, 0, 0, 4, 2, 1], levels: [[0, 50, 5]] },
-                        { id: 4, chunk: 4, bounds: [10, 10, 10, 11, 11, 11], levels: [[1, 0, 8]] }
+                        { chunk: 0, bounds: [0, 0, 0, 1, 1, 1], levels: [[0, 30, 10]] },
+                        { chunk: 1, bounds: [1, 0, 0, 2, 1, 1], levels: [[0, 0, 10]] },
+                        { chunk: 2, bounds: [2, 0, 0, 3, 1, 1], levels: [[0, 10, 20]] },
+                        { chunk: 3, bounds: [3, 0, 0, 4, 2, 1], levels: [[0, 50, 5]] },
+                        { chunk: 4, bounds: [10, 10, 10, 11, 11, 11], levels: [[1, 0, 8]] }
                     ],
                     unitsSpec: [{ level: 0, rows: 55 }, { level: 0, rows: 8 }]
                 });
