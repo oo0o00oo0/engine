@@ -75,9 +75,9 @@ class GSplatOctree {
     groupCount = 0;
 
     /**
-     * Optional chunk-native group metadata (`{ id: Uint32Array, chunk: Int32Array }`).
+     * Optional chunk-native group metadata (`{ chunk: Int32Array }`): a group's id is its index.
      *
-     * @type {{ id: Uint32Array, chunk: Int32Array }|null}
+     * @type {{ chunk: Int32Array }|null}
      */
     groups = null;
 
@@ -333,8 +333,8 @@ class GSplatOctree {
         this.fileForm = new Uint8Array(this.files.length).fill(GSPLAT_FORM_FULL);
         this.fileLoadedForm = new Uint8Array(this.files.length);
 
-        if (data.groups?.id) {
-            this.groupCount = data.groups.id.length;
+        if (data.groups?.chunk) {
+            this.groupCount = data.groups.chunk.length;
             this.groups = data.groups;
         }
 
