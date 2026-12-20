@@ -25,6 +25,12 @@ import { RenderPassGSplatRasterPick } from './render-pass-gsplat-raster-pick.js'
  */
 
 const _pickClearColor = new Color(1, 1, 1, 1);
+const _pickSplitUniforms = [
+    'uViewportDividerNormalizedX',
+    'uHasCompareDataset',
+    'uLeftDatasetId',
+    'uRightDatasetId'
+];
 
 /**
  * Renders splats from the work buffer using instanced quad rendering.
@@ -274,6 +280,22 @@ class GSplatQuadRenderer extends GSplatRenderer {
         }
 
         this._injectFormatChunksInto(this._pickMaterial);
+        const lang = this.device.shaderLanguage;
+        const srcCorner = this._material.hasShaderChunks ? this._material.shaderChunks[lang].get('gsplatCornerVS') : undefined;
+        const pickChunks = this._pickMaterial.shaderChunks[lang];
+        if (srcCorner !== undefined) {
+            pickChunks.set('gsplatCornerVS', srcCorner);
+        } else if (pickChunks.has('gsplatCornerVS')) {
+            pickChunks.delete('gsplatCornerVS');
+        }
+        for (const name of _pickSplitUniforms) {
+            const param = this._material.getParameter(name);
+            if (param) {
+                this._pickMaterial.setParameter(name, param.data);
+            } else if (this._pickMaterial.getParameter(name)) {
+                this._pickMaterial.deleteParameter(name);
+            }
+        }
         for (const stream of this.workBuffer.format.resourceStreams) {
             const texture = this.workBuffer.getTexture(stream.name);
             if (texture) {
